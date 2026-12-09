@@ -1,19 +1,35 @@
-"""スマホブラウザや別 PC から映像を受信・中継するローカル HTTP/MJPEG カメラブリッジサーバー。"""
+"""スマホブラウザや別 PC から映像を受信・中継するローカル HTTP/HTTPS・MJPEG カメラブリッジサーバー。"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
+import secrets
+import shutil
 import socket
 import ssl
+import subprocess
 import threading
 import time
+import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from untitled26dec.infrastructure.camera_bridge_html import MOBILE_SENDER_HTML
+from untitled26dec.infrastructure.camera_bridge_html import render_mobile_sender_html
+from untitled26dec.infrastructure.terminal_qr import render_terminal_qr
+from untitled26dec.infrastructure.tls_certs import ensure_self_signed_cert
+
+_TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_PROXY_HEADERS = (
+    "CF-Connecting-IP",
+    "CF-Ray",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "Forwarded",
+)
 
 
 class LatestFrameBuffer:
@@ -57,15 +73,23 @@ class LatestFrameBuffer:
 
 
 class CameraBridgeHTTPServer(ThreadingHTTPServer):
-    """共有の LatestFrameBuffer を保持するマルチスレッド HTTP サーバー。"""
+    """共有の LatestFrameBuffer・認証トークン・HTTPS ポート情報を保持するマルチスレッドサーバー。"""
 
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(
-        self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler]
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        frame_buffer: LatestFrameBuffer | None = None,
+        access_token: str | None = None,
+        https_port: int | None = None,
     ) -> None:
-        self.frame_buffer = LatestFrameBuffer()
+        self.frame_buffer = frame_buffer if frame_buffer is not None else LatestFrameBuffer()
+        self.access_token = access_token or None
+        self.https_port = https_port
         super().__init__(server_address, handler_cls)
 
 
@@ -80,9 +104,57 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
         del format, args
 
     @property
-    def _buffer(self) -> LatestFrameBuffer:
+    def _bridge_server(self) -> CameraBridgeHTTPServer:
         assert isinstance(self.server, CameraBridgeHTTPServer)
-        return self.server.frame_buffer
+        return self.server
+
+    @property
+    def _buffer(self) -> LatestFrameBuffer:
+        return self._bridge_server.frame_buffer
+
+    def _is_direct_local_request(self) -> bool:
+        """トンネルやプロキシを経由しないローカル PC からの直接アクセスか判定する。"""
+        client_ip = str(self.client_address[0]) if self.client_address else ""
+        if client_ip not in ("127.0.0.1", "::1"):
+            return False
+        for hdr in _PROXY_HEADERS:
+            if self.headers.get(hdr):
+                return False
+        host_header = (self.headers.get("Host") or "").strip().lower()
+        if not host_header:
+            return True
+        if host_header.startswith("[::1]"):
+            return True
+        host_only = host_header.split(":", 1)[0]
+        return host_only in ("localhost", "127.0.0.1")
+
+    def _is_authorized(self) -> bool:
+        """認証トークンが設定されている場合にアクセス可否を検証する。"""
+        expected = self._bridge_server.access_token
+        if not expected:
+            return True
+        if self._is_direct_local_request():
+            return True
+
+        provided = (self.headers.get("X-Bridge-Token") or "").strip()
+        if not provided:
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            values = qs.get("token")
+            if values:
+                provided = values[0].strip()
+
+        if not provided:
+            return False
+        return secrets.compare_digest(provided, expected)
+
+    def _send_forbidden(self) -> None:
+        """認証トークン不一致時に 403 Forbidden を返す。"""
+        body = (
+            "Forbidden: valid session token is required. "
+            "Open the full URL or QR code shown on the PC terminal.\n"
+        ).encode("utf-8")
+        self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", body)
 
     def _send_bytes(
         self,
@@ -106,14 +178,25 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
 
     def _serve_mobile_page(self) -> None:
         """スマホブラウザ用のカメラ送信 UI ページを返す。"""
-        self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", MOBILE_SENDER_HTML.encode("utf-8"))
+        html = render_mobile_sender_html(
+            https_port=self._bridge_server.https_port,
+            require_token=bool(self._bridge_server.access_token),
+        )
+        self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html.encode("utf-8"))
 
     def _serve_health(self) -> None:
         """サーバー稼働状態と最新フレーム鮮度を JSON で返す。"""
         jpeg, seq, updated_at = self._buffer.get_latest()
         age = round(max(0.0, time.time() - updated_at), 3) if updated_at > 0 else None
         payload = json.dumps(
-            {"status": "ok", "has_frame": jpeg is not None, "seq": seq, "last_frame_age_sec": age}
+            {
+                "status": "ok",
+                "has_frame": jpeg is not None,
+                "seq": seq,
+                "last_frame_age_sec": age,
+                "https_port": self._bridge_server.https_port,
+                "token_protected": bool(self._bridge_server.access_token),
+            }
         ).encode("utf-8")
         self._send_bytes(HTTPStatus.OK, "application/json", payload)
 
@@ -154,6 +237,10 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         """パスに応じてモバイル UI・ヘルスチェック・単発 JPEG・MJPEG ストリームへ振り分ける。"""
+        if not self._is_authorized():
+            self._send_forbidden()
+            return
+
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             self._serve_mobile_page()
@@ -168,6 +255,10 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """POST /frame で送られた JPEG バイト列を最新フレームバッファへ上書き格納する。"""
+        if not self._is_authorized():
+            self._send_forbidden()
+            return
+
         path = self.path.split("?", 1)[0]
         if path != "/frame":
             self._send_bytes(HTTPStatus.NOT_FOUND, "", b"")
@@ -208,11 +299,129 @@ def detect_local_ips() -> list[str]:
     return ips
 
 
+def extract_trycloudflare_url(text: str) -> str | None:
+    """cloudflared の出力行から trycloudflare.com の公開 HTTPS URL を抽出する。"""
+    match = _TRYCLOUDFLARE_RE.search(text)
+    return match.group(0) if match else None
+
+
+def find_cloudflared_binary(
+    explicit_path: Path | None = None,
+    base_dir: Path | None = None,
+) -> Path | None:
+    """cloudflared 実行ファイルの場所を探索して返す（未検出時は None）。"""
+    if explicit_path is not None:
+        return explicit_path if explicit_path.is_file() else None
+
+    root = base_dir if base_dir is not None else Path(__file__).resolve().parent
+    local_candidates = (
+        root / ".tools" / "cloudflared.exe",
+        root / ".tools" / "cloudflared",
+    )
+    for candidate in local_candidates:
+        if candidate.is_file():
+            return candidate
+
+    found = shutil.which("cloudflared")
+    return Path(found) if found else None
+
+
+class CloudflareQuickTunnel:
+    """cloudflared Quick Tunnel 子プロセスを起動・監視・終了するラッパー。"""
+
+    def __init__(self, binary_path: Path) -> None:
+        self._binary_path = binary_path
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._url_ready = threading.Event()
+        self._public_url: str | None = None
+        self._recent_lines: list[str] = []
+
+    @property
+    def public_url(self) -> str | None:
+        return self._public_url
+
+    def start(self, local_url: str, timeout: float = 25.0) -> str:
+        """Quick Tunnel を起動し、発行された https://*.trycloudflare.com URL を返す。"""
+        cmd = [
+            str(self._binary_path),
+            "tunnel",
+            "--url",
+            local_url,
+            "--no-autoupdate",
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        self._reader_thread = threading.Thread(target=self._consume_output, daemon=True)
+        self._reader_thread.start()
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._url_ready.wait(timeout=0.2):
+                assert self._public_url is not None
+                return self._public_url
+            if self._proc.poll() is not None:
+                break
+
+        self.stop()
+        tail = "\n".join(self._recent_lines[-8:])
+        raise RuntimeError(
+            "Failed to start Cloudflare Quick Tunnel within timeout.\n"
+            + (f"cloudflared output:\n{tail}" if tail else "Check network/proxy settings.")
+        )
+
+    def _consume_output(self) -> None:
+        """cloudflared の標準出力・エラー出力を読み続け、公開 URL 出現を検知する。"""
+        assert self._proc is not None
+        stream = self._proc.stdout
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                stripped = line.strip()
+                if stripped:
+                    self._recent_lines.append(stripped)
+                    if len(self._recent_lines) > 40:
+                        self._recent_lines.pop(0)
+                    if not self._url_ready.is_set():
+                        url = extract_trycloudflare_url(stripped)
+                        if url:
+                            self._public_url = url
+                            self._url_ready.set()
+        except OSError:
+            return
+
+    def stop(self) -> None:
+        """起動中の cloudflared プロセスを安全に終了する。"""
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
 def create_bridge_server(
     host: str = "0.0.0.0",
     port: int = 8765,
     cert_path: Path | None = None,
     key_path: Path | None = None,
+    *,
+    frame_buffer: LatestFrameBuffer | None = None,
+    access_token: str | None = None,
+    https_port: int | None = None,
 ) -> CameraBridgeHTTPServer:
     """カメラブリッジ HTTP（または TLS 証明書付き HTTPS）サーバーを生成する。
 
@@ -221,8 +430,17 @@ def create_bridge_server(
         port: 待受 TCP ポート番号（0 指定時は OS が空きポートを自動割当）。
         cert_path: HTTPS 有効化時に指定する PEM 証明書ファイルパス。
         key_path: 証明書に対応する秘密鍵ファイルパス（省略可）。
+        frame_buffer: 複数サーバー間で共有するフレームバッファ（省略時は新規作成）。
+        access_token: 外部・トンネルアクセス時に要求する任意セッション認証トークン。
+        https_port: HTTP ページから案内する対向 HTTPS ポート番号（任意）。
     """
-    server = CameraBridgeHTTPServer((host, port), CameraBridgeHandler)
+    server = CameraBridgeHTTPServer(
+        (host, port),
+        CameraBridgeHandler,
+        frame_buffer=frame_buffer,
+        access_token=access_token,
+        https_port=https_port,
+    )
     if cert_path is not None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path) if key_path else None)
@@ -230,44 +448,243 @@ def create_bridge_server(
     return server
 
 
+def _append_token_query(url: str, token: str | None) -> str:
+    """トークンが設定されている場合に URL 末尾へ ?token=... を付与する。"""
+    if not token:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}token={urllib.parse.quote(token, safe='')}"
+
+
 def parse_args() -> argparse.Namespace:
     """コマンドライン引数を解析する。"""
     parser = argparse.ArgumentParser(
-        description="Untitled26Dec Camera Bridge Server (receives frames from phone browser or camera_sender.py)."
+        description=(
+            "Untitled26Dec Camera Bridge Server "
+            "(receives frames from phone browser or camera_sender.py)."
+        )
     )
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0).")
-    parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    parser.add_argument("--port", type=int, default=8765, help="Bind HTTP port (default: 8765).")
+    parser.add_argument(
+        "--https-port",
+        type=int,
+        default=8766,
+        help="Auto self-signed HTTPS port for LAN browsers (default: 8766, 0 for ephemeral).",
+    )
+    parser.add_argument(
+        "--no-https",
+        action="store_true",
+        help="Disable the automatic secondary self-signed HTTPS listener.",
+    )
     parser.add_argument("--cert", type=Path, default=None, help="Optional TLS certificate PEM for HTTPS.")
     parser.add_argument("--key", type=Path, default=None, help="Optional TLS private key PEM for HTTPS.")
+    parser.add_argument(
+        "--cert-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent / ".certs",
+        help="Directory for auto-generated self-signed TLS certificates.",
+    )
+    parser.add_argument(
+        "--tunnel",
+        action="store_true",
+        help="Start Cloudflare Quick Tunnel for trusted HTTPS (works on Firefox / DuckDuckGo / Safari).",
+    )
+    parser.add_argument(
+        "--cloudflared",
+        type=Path,
+        default=None,
+        help="Optional explicit path to cloudflared executable.",
+    )
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Optional explicit access token for remote/tunnel requests.",
+    )
+    parser.add_argument(
+        "--no-token",
+        action="store_true",
+        help="Disable automatic one-time token authentication even in --tunnel mode.",
+    )
+    parser.add_argument(
+        "--no-qr",
+        action="store_true",
+        help="Disable terminal QR code display.",
+    )
     return parser.parse_args()
 
 
-def main() -> int:
-    """ブリッジサーバーを起動し、接続 URL を表示して待機する。"""
-    args = parse_args()
-    scheme = "https" if args.cert else "http"
-    server = create_bridge_server(args.host, args.port, args.cert, args.key)
-    actual_port = server.server_address[1]
+def _start_auto_https_server(
+    host: str,
+    requested_port: int,
+    cert_dir: Path,
+    local_ips: list[str],
+    shared_buffer: LatestFrameBuffer,
+    access_token: str | None,
+) -> tuple[CameraBridgeHTTPServer | None, threading.Thread | None]:
+    """LAN ブラウザ向けに自己署名証明書付き HTTPS サーバーを副待受で起動する。"""
+    try:
+        cert_path, key_path = ensure_self_signed_cert(cert_dir, extra_ips=local_ips)
+    except Exception as exc:
+        print(f"[Warning] Auto self-signed HTTPS setup skipped: {exc}")
+        return None, None
 
-    print("========================================")
+    https_server: CameraBridgeHTTPServer | None = None
+    for port_candidate in (requested_port, 0):
+        try:
+            https_server = create_bridge_server(
+                host=host,
+                port=port_candidate,
+                cert_path=cert_path,
+                key_path=key_path,
+                frame_buffer=shared_buffer,
+                access_token=access_token,
+            )
+            break
+        except OSError as exc:
+            if port_candidate == 0:
+                print(f"[Warning] Failed to bind auto HTTPS listener: {exc}")
+                return None, None
+            print(f"[Warning] HTTPS port {port_candidate} is busy; assigning an open port...")
+
+    assert https_server is not None
+    thread = threading.Thread(target=https_server.serve_forever, daemon=True)
+    thread.start()
+    return https_server, thread
+
+
+def main() -> int:
+    """ブリッジサーバーを起動し、接続 URL・QR コードを表示して待機する。"""
+    args = parse_args()
+    local_ips = detect_local_ips()
+    access_token: str | None = None
+    if not args.no_token:
+        if args.token:
+            access_token = args.token.strip() or None
+        elif args.tunnel:
+            access_token = secrets.token_urlsafe(18)
+
+    shared_buffer = LatestFrameBuffer()
+    https_server: CameraBridgeHTTPServer | None = None
+    https_thread: threading.Thread | None = None
+    tunnel: CloudflareQuickTunnel | None = None
+
+    primary_scheme = "https" if args.cert else "http"
+    primary_server = create_bridge_server(
+        args.host,
+        args.port,
+        args.cert,
+        args.key,
+        frame_buffer=shared_buffer,
+        access_token=access_token,
+    )
+    actual_port = primary_server.server_address[1]
+
+    if args.cert is None and not args.no_https:
+        https_server, https_thread = _start_auto_https_server(
+            host=args.host,
+            requested_port=args.https_port,
+            cert_dir=args.cert_dir,
+            local_ips=local_ips,
+            shared_buffer=shared_buffer,
+            access_token=access_token,
+        )
+        if https_server is not None:
+            actual_https_port = https_server.server_address[1]
+            primary_server.https_port = actual_https_port
+            https_server.https_port = actual_https_port
+
+    tunnel_url: str | None = None
+    if args.tunnel:
+        if args.cert is not None:
+            print("[Warning] --tunnel requires HTTP on the primary port; omit --cert when using --tunnel.")
+        else:
+            binary = find_cloudflared_binary(args.cloudflared)
+            if binary is None:
+                print(
+                    "[Error] cloudflared was not found.\n"
+                    "  Run no_camera_tunnel.bat (or no_camera_install.ps1 -Tunnel) to auto-download it,\n"
+                    "  or install cloudflared and pass --cloudflared <path>."
+                )
+                primary_server.server_close()
+                if https_server is not None:
+                    https_server.shutdown()
+                    https_server.server_close()
+                return 1
+            print("Starting Cloudflare Quick Tunnel (trusted HTTPS for Firefox / DuckDuckGo / Safari)...")
+            tunnel = CloudflareQuickTunnel(binary)
+            try:
+                raw_tunnel_url = tunnel.start(f"http://127.0.0.1:{actual_port}")
+                tunnel_url = _append_token_query(raw_tunnel_url, access_token)
+            except Exception as exc:
+                print(f"[Error] {exc}")
+                primary_server.server_close()
+                if https_server is not None:
+                    https_server.shutdown()
+                    https_server.server_close()
+                return 1
+
+    print("============================================================")
     print("  Untitled26Dec Camera Bridge Server")
-    print("========================================")
-    print(f"  Local URL   : {scheme}://localhost:{actual_port}")
-    for ip in detect_local_ips():
-        print(f"  Network URL : {scheme}://{ip}:{actual_port}")
+    print("============================================================")
+    print(f"  Local URL (PC)    : {primary_scheme}://localhost:{actual_port}")
+    if tunnel_url:
+        print("  ----------------------------------------------------------")
+        print("  Trusted HTTPS Tunnel (Firefox / DuckDuckGo / Safari / Chrome):")
+        print(f"    {tunnel_url}")
+    if https_server is not None:
+        https_port = https_server.server_address[1]
+        print("  ----------------------------------------------------------")
+        print("  LAN Auto-HTTPS (Chrome / PC Firefox / Safari — accept cert warning once):")
+        for ip in local_ips:
+            print(f"    {_append_token_query(f'https://{ip}:{https_port}', access_token)}")
+    if local_ips:
+        print("  LAN HTTP (Android USB adb reverse / fallback):")
+        for ip in local_ips:
+            print(f"    {_append_token_query(f'{primary_scheme}://{ip}:{actual_port}', access_token)}")
+
+    qr_target: str | None = None
+    qr_label = ""
+    if tunnel_url:
+        qr_target = tunnel_url
+        qr_label = "Trusted HTTPS Tunnel (Firefox / DuckDuckGo / Safari / Chrome)"
+    elif https_server is not None and local_ips:
+        https_port = https_server.server_address[1]
+        qr_target = _append_token_query(f"https://{local_ips[0]}:{https_port}", access_token)
+        qr_label = "LAN Auto-HTTPS"
+    elif local_ips:
+        qr_target = _append_token_query(f"{primary_scheme}://{local_ips[0]}:{actual_port}", access_token)
+        qr_label = "LAN HTTP"
+
+    if qr_target and not args.no_qr:
+        print("")
+        print(f"  Scan QR Code [{qr_label}]:")
+        for line in render_terminal_qr(qr_target).splitlines():
+            print("    " + line)
+
     print("")
-    print("  1) Open the URL above on your phone browser (same Wi-Fi / USB tethering),")
-    print("     or run: uv run python camera_sender.py --server http://localhost:" + str(actual_port))
-    print("  2) Launch Untitled26Dec with: play_no_camera.bat (or uv run python main.py --network-cam)")
+    print("  1) Open the URL / QR code above on your phone browser and tap 'Start Camera'.")
+    if not tunnel_url:
+        print("     * For Firefox (Android) / DuckDuckGo: use no_camera_tunnel.bat (or --tunnel)")
+        print(f"       or Android USB: adb reverse tcp:{actual_port} tcp:{actual_port} -> http://localhost:{actual_port}")
+    print("  2) Keep this window open, then launch Untitled26Dec with: play_no_camera.bat")
     print("  Press Ctrl+C to stop.")
-    print("========================================")
+    print("============================================================")
 
     try:
-        server.serve_forever()
+        primary_server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping Untitled26Dec Camera Bridge Server...")
     finally:
-        server.server_close()
+        if tunnel is not None:
+            tunnel.stop()
+        primary_server.server_close()
+        if https_server is not None:
+            https_server.shutdown()
+            https_server.server_close()
+        if https_thread is not None:
+            https_thread.join(timeout=2.0)
     return 0
 
 
