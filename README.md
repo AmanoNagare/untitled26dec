@@ -17,8 +17,9 @@ Windows 環境では、コマンドを直接入力しなくても**同梱のス�
   - MediaPipe `HandLandmarker`（`num_hands=2`、`VIDEO` モード、入力幅 `640px` 以下に軽量化）と `pygame-ce` による軽快な 60fps 描画。
 - **管理者権限不要・ワンクリック導入（大学PC対応）**
   - Python 未導入・PowerShell 実行制限のある Windows PC でも、同梱の `.bat` / `.ps1` スクリプトを実行するだけでユーザー領域に環境構築できます。
-- **WebカメラなしPC対応（スマホカメラ連携）**
-  - `no_camera_install.ps1`（または `no_camera_install.bat`）を実行するだけで、環境セットアップからカメラ中継サーバー起動まで自動で行い、スマホのブラウザをWebカメラ代わりに使えます。
+- **WebカメラなしPC対応（スマホカメラ連携：Firefox / DuckDuckGo / Safari / Chrome 対応）**
+  - `no_camera_tunnel.bat`（正規 HTTPS トンネル＋ワンタイムトークン＋QRコード）を使えば、Firefox や DuckDuckGo を含むあらゆるスマホブラウザから**証明書警告ゼロ・スマホ設定ゼロ**でWebカメラ化できます。
+  - 通常の `no_camera_install.bat` でも、ローカル PC 向け HTTP (`8765`) と LAN 向け自動自己署名 HTTPS (`8766`) を同時待受し、オフライン・超低遅延でプレイ可能です。
 - **動的ステージロード＆可変長ステージ**
   - `stages/` フォルダにステージ JSON を追加するだけで、コード変更なしにメニュー画面へ自動反映されます。
 
@@ -32,7 +33,8 @@ Windows 環境では、コマンドを直接入力しなくても**同梱のス�
 |---|---|
 | `install.bat` / `install.ps1` | **【WebカメラありPC】** 初回セットアップ（`uv` 導入・依存構築・モデル取得・ステージ確認） |
 | `play.bat` / `play.ps1` | **【WebカメラありPC】** Untitled26Dec を起動 |
-| `no_camera_install.bat` / `no_camera_install.ps1` | **【WebカメラなしPC】** `uv` 導入・セットアップからカメラ中継サーバー起動まで一括実行 |
+| `no_camera_install.bat` / `no_camera_install.ps1` | **【WebカメラなしPC・LAN直結】** セットアップ＆カメラ中継サーバー起動（HTTP `8765` + 自動自己署名 HTTPS `8766` + QR 表示） |
+| `no_camera_tunnel.bat` | **【WebカメラなしPC・Firefox / DuckDuckGo 推奨】** セットアップ＆正規 HTTPS トンネル起動（警告ゼロ・端末間通信制限も突破） |
 | `play_no_camera.bat` / `play_no_camera.ps1` | **【WebカメラなしPC】** ネットワークカメラモードで Untitled26Dec を起動 |
 
 > **ダブルクリックで実行したい場合:** `.bat` ファイルを使うと、PowerShell の実行ポリシー制限がある大学 PC でもそのまま動作します（PowerShell から直接 `.ps1` を実行しても同様に動作します）。  
@@ -50,20 +52,35 @@ Windows 環境では、コマンドを直接入力しなくても**同梱のス�
 
 ### B. Webカメラがない PC での起動手順（スマホをカメラとして使う）
 
-1. **`no_camera_install.bat`**（または **`no_camera_install.ps1`**）を実行します。
-   - 初回は `uv` のダウンロード・依存構築・モデル取得まで自動で行い、そのままカメラ中継サーバー（`camera_bridge.py`）が起動します。
-   - 2回目以降は既存セットアップを高速スキップし、そのまま中継サーバーが立ち上がります。
-   - ターミナルに `http://localhost:8765` と LAN 用 URL（例：`http://192.168.x.x:8765`）が表示されます。
-2. **スマホのブラウザでカメラ映像を送信します。**
-   - PC とスマホを同じ Wi-Fi（または USB テザリング）で接続し、表示された URL をスマホブラウザで開いて **`Start Camera`** をタップします（`Flip Camera` で内カメラ／外カメラ切替可）。
-   > **HTTP 接続でスマホブラウザがカメラ起動（`getUserMedia`）をブロックする場合:**
-   > - **Android + USB 接続（確実・低遅延）:** USB デバッグを有効にして PC と接続し、`adb reverse tcp:8765 tcp:8765` を実行したうえで、スマホブラウザから `http://localhost:8765` を開きます。
-   > - **Wi-Fi のまま使う場合（Chrome）:** スマホ版 Chrome の `chrome://flags/#unsafely-treat-insecure-origin-as-secure` を有効化し、PC の URL（例：`http://192.168.x.x:8765`）を登録して再起動します。
-   > - **HTTPS で起動する場合:** 証明書を用意し `no_camera_install.ps1 -Cert cert.pem -Key key.pem` を指定できます。
+利用するスマホブラウザやネットワーク環境に合わせて、以下のいずれかの方法でブリッジサーバーを起動します。
+
+#### パターン 1（おすすめ）：Firefox / DuckDuckGo / Safari / Chrome すべてで一発接続（正規 HTTPS トンネル）
+1. **`no_camera_tunnel.bat`**（または `no_camera_install.ps1 -Tunnel`）を実行します。
+   - 初回は `uv`・依存関係・モデルに加え、`cloudflared`（Apache-2.0、アカウント不要・管理者権限不要）を `.tools/` へ自動取得し、正規 SSL 証明書付きの公開 HTTPS URL（`https://xxxx.trycloudflare.com/?token=...`）と **QR コード**をターミナルへ表示します。
+   - 外部からの不正アクセスを防ぐため、起動ごとにランダムな **ワンタイム認証トークン** が自動付与されます（ローカル PC 側の `play_no_camera.bat` からはトークン不要でそのまま接続できます）。
+   - 大学 Wi-Fi の端末間通信制限（AP アイソレーション）がある環境でも動作します。
+2. **スマホで QR コードを読み取る**（または表示された `https://...` URL を Firefox / DuckDuckGo / Safari / Chrome で開く）→ **`Start Camera`** をタップします（`Flip Camera` で内／外カメラ切替可）。
 3. **中継サーバーのウィンドウを開いたまま、** **`play_no_camera.bat`**（または **`play_no_camera.ps1`**）を実行してプレイ開始！
 
-> **カメラ付き別 PC から映像を送る場合（補足）:**  
-> 別 PC 側で `camera_sender.py` を使うと、PC の Web カメラ映像（または `--dummy` によるテストパターン）を中継サーバーへ送信できます。
+#### パターン 2：完全 LAN 直結・オフライン・超低遅延（自動自己署名 HTTPS）
+1. **`no_camera_install.bat`**（または **`no_camera_install.ps1`**）を実行します。
+   - ローカル PC 用 HTTP（`http://localhost:8765`）とスマホ用 LAN 自動自己署名 HTTPS（`https://192.168.x.x:8766`）を同時待受し、QR コードを表示します。
+2. PC とスマホを同じ Wi-Fi（または USB テザリング）で接続し、表示された QR コード（`https://192.168.x.x:8766`）を開いて初回のみ証明書警告で「続行」を選択 → **`Start Camera`** をタップします。
+3. 中継サーバーを開いたまま **`play_no_camera.bat`** を実行してプレイ開始！
+
+#### スマホブラウザ別の対応目安
+
+| スマホブラウザ | パターン 1（`no_camera_tunnel.bat`） | パターン 2（LAN 自動 HTTPS） | Android USB + `adb reverse` (`http://localhost:8765`) |
+|---|:---:|:---:|:---:|
+| **Firefox (Android / PC)** | **◎ 推奨**（警告なし） | △〜○（PC版は○、Android版は証明書警告で制限される場合あり） | **◎**（超低遅延） |
+| **DuckDuckGo (Android / iOS)** | **◎ 推奨**（警告なし） | ×〜△（自己署名証明書を拒否しやすい） | **◎**（Androidのみ・超低遅延） |
+| **Chrome / Edge / Brave** | **◎**（警告なし） | **○**（初回警告突破・フラグ設定不要） | **◎**（Androidのみ・超低遅延） |
+| **Safari (iOS)** | **◎ 推奨**（警告なし） | ○（初回警告突破） | —（非対応） |
+
+> **補足オプション:**
+> - **Android + USB 接続（超低遅延・Firefox / DuckDuckGo 対応）:** USB デバッグ有効化後に `adb reverse tcp:8765 tcp:8765` を実行し、スマホブラウザで `http://localhost:8765` を開きます（`localhost` は HTTP でも全ブラウザでカメラ許可対象です）。
+> - **独自証明書で起動する場合:** `no_camera_install.ps1 -Cert cert.pem -Key key.pem` を指定できます。
+> - **カメラ付き別 PC から映像を送る場合:** 別 PC 側で `camera_sender.py` を使うと、PC の Web カメラ映像（または `--dummy` テストパターン）を中継サーバーへ送信できます。
 
 ---
 
@@ -164,15 +181,16 @@ Windows 環境では、コマンドを直接入力しなくても**同梱のス�
 untitled26dec/
 ├── install.bat / install.ps1                  # WebカメラありPC向け自動セットアップ
 ├── play.bat / play.ps1                        # WebカメラありPC向け起動ランチャー
-├── no_camera_install.bat / .ps1               # WebカメラなしPC向けセットアップ＆ブリッジ起動
+├── no_camera_install.bat / .ps1               # WebカメラなしPC向けセットアップ＆LANブリッジ起動（HTTP+自動HTTPS）
+├── no_camera_tunnel.bat                       # WebカメラなしPC向け正規HTTPSトンネル起動（Firefox/DuckDuckGo推奨）
 ├── play_no_camera.bat / .ps1                  # WebカメラなしPC向けゲーム起動ランチャー
 ├── main.py                                    # エントリーポイント・依存性組み立て・互換ファサード
-├── camera_bridge.py                           # ローカル HTTP/MJPEG カメラ中継サーバー
+├── camera_bridge.py                           # HTTP/HTTPS・MJPEG カメラ中継サーバー（トークン認証・トンネル・QR対応）
 ├── camera_sender.py                           # 別PC・テスト用カメラ送信CLI（--dummy対応）
 ├── generate_stages.py                         # 組み込み3ステージ（easy/normal/hard）生成CLI
 ├── models/                                    # MediaPipeモデル配置先（初回自動ダウンロード）
 ├── stages/                                    # 動的ロードされるステージJSON群
-├── tests/                                     # ユニットテストスイート（59テスト）
+├── tests/                                     # ユニットテストスイート（66テスト）
 └── untitled26dec/
     ├── domain/                                # [Domain層] 純粋モデル・判定ロジック（外部ライブラリ非依存）
     │   ├── models.py                          # 値オブジェクト・ランタイムモデル・色定数
@@ -184,7 +202,9 @@ untitled26dec/
     │   └── stage_presets.py                   # 組み込み3ステージ（EASY/NORMAL/HARD）譜面定義
     ├── infrastructure/                        # [Infrastructure層] ハードウェア・外部I/O
     │   ├── camera_sources.py                  # FrameSource抽象 / CameraStream / NetworkCameraStream
-    │   ├── camera_bridge_html.py              # スマホブラウザ向け送信 UI テンプレート
+    │   ├── camera_bridge_html.py              # スマホブラウザ向け送信 UI（Firefox/DuckDuckGo/Safari/Chrome互換）
+    │   ├── tls_certs.py                       # LAN 自動自己署名 TLS 証明書生成・キャッシュ
+    │   ├── terminal_qr.py                     # ターミナル用 QR コード描画（UTF-8 / cp932 フォールバック対応）
     │   └── hand_tracker.py                    # MediaPipe 軽量ハンドトラッキング（HandTracker）
     └── presentation/                          # [Presentation層] 画面状態・UI・2.5D描画
         ├── states.py                          # Stateパターン（MenuState / PlayingState / ResultState）
@@ -231,4 +251,7 @@ uv run python -m unittest discover -s tests -v
 - **MediaPipe / `hand_landmarker.task`**: Apache License 2.0
 - **OpenCV (`opencv-python`)**: Apache License 2.0
 - **NumPy**: BSD-3-Clause License
+- **cryptography**: Apache License 2.0 / BSD-3-Clause License（デュアルライセンス）
+- **segno**: BSD-3-Clause License
+- **cloudflared**（`no_camera_tunnel.bat` 利用時のみ自動取得）: Apache License 2.0
 - **pygame-ce**: LGPL v2.1（動的インポート利用のため、本プロジェクトのソースコード側へのコピーレフト伝播はありません。単一バイナリとして同梱再配布する場合のみ LGPL v2.1 の条件にご注意ください）
