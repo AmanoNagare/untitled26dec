@@ -1,0 +1,38 @@
+# Python-generated files
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+
+# Test / lint / coverage caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Untitled26Dec temporary / generated runtime files & dev notes
+stages/_editor_preview.json
+models/*.task
+nisshi.md
+
+# Local settings, environment variables & local TLS certs
+.editor_settings.json
+.env
+.env.*
+*.pem
+*.key
+
+# Editor / IDE / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
