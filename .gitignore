@@ -23,10 +23,12 @@ stages/_editor_preview.json
 models/*.task
 nisshi.md
 
-# Local settings, environment variables & local TLS certs
+# Local settings, environment variables & local TLS certs / helper binaries
 .editor_settings.json
 .env
 .env.*
+.certs/
+.tools/
 *.pem
 *.key
 
