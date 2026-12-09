@@ -1,8 +1,12 @@
 param(
     [string]$BindHost = "0.0.0.0",
     [int]$Port = 8765,
+    [int]$HttpsPort = 8766,
     [string]$Cert = "",
     [string]$Key = "",
+    [switch]$NoHttps,
+    [switch]$Tunnel,
+    [switch]$NoQr,
     [switch]$SkipInstall
 )
 
@@ -11,10 +15,18 @@ $ErrorActionPreference = "Stop"
 
 # Ensure TLS 1.2 for HTTPS downloads on older Windows PowerShell 5.1 environments.
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# Ensure UTF-8 console output so Unicode QR codes render cleanly.
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+    # Non-interactive hosts may not allow modifying console encoding.
+}
 
 $ProjectDir = $PSScriptRoot
 $InstallScript = Join-Path $ProjectDir "install.ps1"
 $BridgeScript = Join-Path $ProjectDir "camera_bridge.py"
+$ToolsDir = Join-Path $ProjectDir ".tools"
+$LocalCloudflared = Join-Path $ToolsDir "cloudflared.exe"
 
 function Add-UvPathsToSession {
     $candidates = @(
@@ -29,6 +41,38 @@ function Add-UvPathsToSession {
             $existing += $norm
         }
     }
+}
+
+function Ensure-CloudflaredBinary {
+    if ((Test-Path -LiteralPath $LocalCloudflared) -and ((Get-Item -LiteralPath $LocalCloudflared).Length -gt 0)) {
+        Write-Host "  Found local cloudflared: $LocalCloudflared" -ForegroundColor Green
+        return $LocalCloudflared
+    }
+    $existingCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+    if ($existingCmd) {
+        Write-Host "  Found cloudflared in PATH: $($existingCmd.Source)" -ForegroundColor Green
+        return $existingCmd.Source
+    }
+
+    if (-not (Test-Path -LiteralPath $ToolsDir)) {
+        [System.IO.Directory]::CreateDirectory($ToolsDir) | Out-Null
+    }
+    $arch = if ([Environment]::Is64BitOperatingSystem) { "amd64" } else { "386" }
+    $downloadUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-$arch.exe"
+    Write-Host "  Downloading cloudflared ($arch) into .tools\cloudflared.exe (no admin required)..." -ForegroundColor Gray
+    try {
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $LocalCloudflared -UseBasicParsing
+    } catch {
+        if (Test-Path -LiteralPath $LocalCloudflared) {
+            Remove-Item -LiteralPath $LocalCloudflared -Force -ErrorAction SilentlyContinue
+        }
+        throw "Failed to download cloudflared from $downloadUrl. Check network/proxy settings."
+    }
+    if (-not ((Test-Path -LiteralPath $LocalCloudflared) -and ((Get-Item -LiteralPath $LocalCloudflared).Length -gt 0))) {
+        throw "cloudflared download failed or resulted in an empty file."
+    }
+    Write-Host "  cloudflared downloaded: $LocalCloudflared" -ForegroundColor Green
+    return $LocalCloudflared
 }
 
 Write-Host "================================================" -ForegroundColor Cyan
@@ -53,23 +97,44 @@ if (-not (Test-Path -LiteralPath $BridgeScript)) {
     throw "camera_bridge.py not found at: $BridgeScript"
 }
 
+$cloudflaredPath = ""
+if ($Tunnel) {
+    Write-Host ""
+    Write-Host "[Tunnel] Checking cloudflared binary for trusted HTTPS (Firefox / DuckDuckGo / Safari)..." -ForegroundColor Yellow
+    $cloudflaredPath = Ensure-CloudflaredBinary
+}
+
 Write-Host ""
 Write-Host "================================================" -ForegroundColor Green
-Write-Host "  Starting Camera Bridge Server (Port $Port)..." -ForegroundColor Green
+if ($Tunnel) {
+    Write-Host "  Starting Camera Bridge + Trusted HTTPS Tunnel..." -ForegroundColor Green
+} else {
+    Write-Host "  Starting Camera Bridge Server (HTTP:$Port / Auto-HTTPS:$HttpsPort)..." -ForegroundColor Green
+}
 Write-Host "================================================" -ForegroundColor Green
-Write-Host "1) Open the Network URL shown below on your smartphone browser and tap 'Start Camera'."
-Write-Host "   (If HTTP camera access is blocked on Android USB, run: adb reverse tcp:$Port tcp:$Port"
-Write-Host "    and open http://localhost:$Port on your phone.)"
+Write-Host "1) Scan the QR code or open the HTTPS URL shown below on your smartphone browser, then tap 'Start Camera'."
+if (-not $Tunnel) {
+    Write-Host "   * Using Firefox (Android) or DuckDuckGo? Run no_camera_tunnel.bat (or -Tunnel) for zero-warning trusted HTTPS."
+}
 Write-Host "2) Keep this window open, then launch Untitled26Dec with: play_no_camera.bat (or play_no_camera.ps1)"
 Write-Host ""
 
 Set-Location -LiteralPath $ProjectDir
-$bridgeArgs = @("run", "python", "camera_bridge.py", "--host", $BindHost, "--port", "$Port")
+$bridgeArgs = @("run", "python", "camera_bridge.py", "--host", $BindHost, "--port", "$Port", "--https-port", "$HttpsPort")
 if (-not [string]::IsNullOrWhiteSpace($Cert)) {
     $bridgeArgs += @("--cert", $Cert)
 }
 if (-not [string]::IsNullOrWhiteSpace($Key)) {
     $bridgeArgs += @("--key", $Key)
+}
+if ($NoHttps) {
+    $bridgeArgs += "--no-https"
+}
+if ($Tunnel) {
+    $bridgeArgs += @("--tunnel", "--cloudflared", $cloudflaredPath)
+}
+if ($NoQr) {
+    $bridgeArgs += "--no-qr"
 }
 
 & uv @bridgeArgs
