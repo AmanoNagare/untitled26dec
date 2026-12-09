@@ -149,12 +149,18 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
         return secrets.compare_digest(provided, expected)
 
     def _send_forbidden(self) -> None:
-        """認証トークン不一致時に 403 Forbidden を返す。"""
+        """認証トークン不一致時に 403 Forbidden を返し、Keep-Alive 境界崩れを防ぐため接続を閉じる。"""
+        self.close_connection = True
         body = (
             "Forbidden: valid session token is required. "
             "Open the full URL or QR code shown on the PC terminal.\n"
         ).encode("utf-8")
-        self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", body)
+        self._send_bytes(
+            HTTPStatus.FORBIDDEN,
+            "text/plain; charset=utf-8",
+            body,
+            {"Connection": "close"},
+        )
 
     def _send_bytes(
         self,
@@ -261,7 +267,8 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
 
         path = self.path.split("?", 1)[0]
         if path != "/frame":
-            self._send_bytes(HTTPStatus.NOT_FOUND, "", b"")
+            self.close_connection = True
+            self._send_bytes(HTTPStatus.NOT_FOUND, "", b"", {"Connection": "close"})
             return
 
         try:
@@ -270,7 +277,8 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
             length = 0
 
         if length <= 0 or length > self.MAX_FRAME_BYTES:
-            self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"")
+            self.close_connection = True
+            self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"", {"Connection": "close"})
             return
 
         seq = self._buffer.update(self.rfile.read(length))

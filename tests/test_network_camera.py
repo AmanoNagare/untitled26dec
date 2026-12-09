@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
+import ssl
+import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
+from pathlib import Path
 
+from cryptography import x509
 import numpy as np
 
 import camera_bridge
 import camera_sender
 import main
+from untitled26dec.infrastructure.camera_bridge_html import render_mobile_sender_html
 from untitled26dec.infrastructure.hand_tracker import FrameSource, NetworkCameraStream, open_camera
+from untitled26dec.infrastructure.terminal_qr import render_terminal_qr
+from untitled26dec.infrastructure.tls_certs import ensure_self_signed_cert
 
 
 class TestNetworkCameraBridge(unittest.TestCase):
@@ -136,6 +146,249 @@ class TestNetworkCameraBridge(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["main.py", "--camera", "http://192.168.1.50:8765"]):
             args = main.parse_args()
             self.assertEqual(args.camera, "http://192.168.1.50:8765")
+
+    def test_mobile_html_browser_compatibility_improvements(self) -> None:
+        html = render_mobile_sender_html(https_port=8766, require_token=True)
+        # Strict max: 30 frameRate constraint must not be present (breaks Firefox/mobile sensors)
+        self.assertNotIn("max: 30", html)
+        self.assertIn("acquireCameraStream", html)
+        self.assertIn("AbortController", html)
+        self.assertIn("wakeLock", html)
+        self.assertIn("X-Bridge-Token", html)
+        self.assertIn('data-https-port="8766"', html)
+        self.assertIn('data-require-token="true"', html)
+        self.assertIn("no_camera_tunnel.bat", html)
+
+
+class TestSelfSignedHttpsAndDualBridge(unittest.TestCase):
+    def test_self_signed_cert_generation_reuse_and_ip_san_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_dir = Path(tmp)
+            cert_path, key_path = ensure_self_signed_cert(cert_dir, extra_ips=["192.168.10.25"])
+            self.assertTrue(cert_path.is_file())
+            self.assertTrue(key_path.is_file())
+
+            cert1 = x509.load_pem_x509_certificate(cert_path.read_bytes())
+            san1 = cert1.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            ips1 = set(san1.get_values_for_type(x509.IPAddress))
+            dns1 = set(san1.get_values_for_type(x509.DNSName))
+            self.assertIn("localhost", dns1)
+            self.assertIn(ipaddress.ip_address("127.0.0.1"), ips1)
+            self.assertIn(ipaddress.ip_address("192.168.10.25"), ips1)
+
+            # Same IP set -> reuses existing cert without regenerating
+            ensure_self_signed_cert(cert_dir, extra_ips=["192.168.10.25"])
+            cert2 = x509.load_pem_x509_certificate(cert_path.read_bytes())
+            self.assertEqual(cert1.serial_number, cert2.serial_number)
+
+            # New LAN IP added -> automatically regenerates cert containing new IP SAN
+            ensure_self_signed_cert(cert_dir, extra_ips=["192.168.10.25", "10.0.0.42"])
+            cert3 = x509.load_pem_x509_certificate(cert_path.read_bytes())
+            self.assertNotEqual(cert1.serial_number, cert3.serial_number)
+            san3 = cert3.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            ips3 = set(san3.get_values_for_type(x509.IPAddress))
+            self.assertIn(ipaddress.ip_address("10.0.0.42"), ips3)
+
+    def test_dual_http_and_https_share_frame_buffer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path, key_path = ensure_self_signed_cert(Path(tmp), extra_ips=["127.0.0.1"])
+            shared_buf = camera_bridge.LatestFrameBuffer()
+            https_srv = camera_bridge.create_bridge_server(
+                host="127.0.0.1",
+                port=0,
+                cert_path=cert_path,
+                key_path=key_path,
+                frame_buffer=shared_buf,
+            )
+            https_port = https_srv.server_address[1]
+            http_srv = camera_bridge.create_bridge_server(
+                host="127.0.0.1",
+                port=0,
+                frame_buffer=shared_buf,
+                https_port=https_port,
+            )
+            http_port = http_srv.server_address[1]
+
+            t_http = threading.Thread(target=http_srv.serve_forever, daemon=True)
+            t_https = threading.Thread(target=https_srv.serve_forever, daemon=True)
+            t_http.start()
+            t_https.start()
+            try:
+                # HTTP root page advertises the auto-HTTPS port
+                with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/") as resp:
+                    html = resp.read().decode("utf-8")
+                    self.assertIn(f'data-https-port="{https_port}"', html)
+
+                # Upload JPEG over HTTPS (as phone browser does)
+                img = np.full((180, 320, 3), (30, 60, 230), dtype=np.uint8)
+                jpeg = camera_sender.encode_frame_jpeg(img, max_width=320, quality=90)
+                ctx = ssl._create_unverified_context()
+                conn = http.client.HTTPSConnection("127.0.0.1", https_port, timeout=3.0, context=ctx)
+                try:
+                    conn.request("POST", "/frame", body=jpeg, headers={"Content-Type": "image/jpeg"})
+                    post_resp = conn.getresponse()
+                    post_resp.read()
+                    self.assertEqual(post_resp.status, 204)
+                finally:
+                    conn.close()
+
+                # Local PC reads the exact frame via HTTP (play_no_camera.bat compatibility)
+                stream = open_camera(f"http://127.0.0.1:{http_port}", width=640, height=360)
+                self.assertIsNotNone(stream)
+                assert isinstance(stream, NetworkCameraStream)
+                try:
+                    alive, frame, seq = stream.get_latest()
+                    self.assertTrue(alive)
+                    self.assertTrue(stream.has_real_frame)
+                    self.assertGreaterEqual(seq, 1)
+                    b, g, r = (int(v) for v in frame[90, 160])
+                    self.assertGreater(r, 200)
+                    self.assertLess(b, 80)
+                finally:
+                    stream.close()
+            finally:
+                http_srv.shutdown()
+                http_srv.server_close()
+                https_srv.shutdown()
+                https_srv.server_close()
+                t_http.join(timeout=2.0)
+                t_https.join(timeout=2.0)
+
+
+class TestTunnelTokenAuthAndHelpers(unittest.TestCase):
+    def setUp(self) -> None:
+        self.token = "test-session-token-9876"
+        self.server = camera_bridge.create_bridge_server(
+            host="127.0.0.1",
+            port=0,
+            access_token=self.token,
+        )
+        self.port = self.server.server_address[1]
+        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server_thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.server_thread.join(timeout=2.0)
+
+    def test_direct_local_access_allowed_without_token(self) -> None:
+        # Local PC (play_no_camera.bat) hits http://127.0.0.1 without proxy headers -> allowed
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health") as resp:
+            self.assertEqual(resp.status, 200)
+            info = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(info["token_protected"])
+
+    def test_proxied_tunnel_requests_require_valid_token(self) -> None:
+        img = np.full((120, 160, 3), (40, 200, 40), dtype=np.uint8)
+        jpeg = camera_sender.encode_frame_jpeg(img, max_width=160, quality=85)
+
+        # 1) Tunneled GET / without token -> 403
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+        try:
+            conn.request(
+                "GET",
+                "/",
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                },
+            )
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 403)
+
+            # 2) Tunneled GET / with wrong token -> 403
+            conn.request(
+                "GET",
+                "/?token=wrong-token",
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                },
+            )
+            r2 = conn.getresponse()
+            r2.read()
+            self.assertEqual(r2.status, 403)
+
+            # 3) Tunneled GET / with valid ?token=... -> 200
+            conn.request(
+                "GET",
+                f"/?token={self.token}",
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                },
+            )
+            r3 = conn.getresponse()
+            body3 = r3.read().decode("utf-8")
+            self.assertEqual(r3.status, 200)
+            self.assertIn("Untitled26Dec CAMERA", body3)
+
+            # 4) Tunneled POST /frame without token -> 403
+            conn.request(
+                "POST",
+                "/frame",
+                body=jpeg,
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "X-Forwarded-For": "203.0.113.10",
+                    "Content-Type": "image/jpeg",
+                },
+            )
+            r4 = conn.getresponse()
+            r4.read()
+            self.assertEqual(r4.status, 403)
+
+            # 5) Tunneled POST /frame with X-Bridge-Token -> 204
+            conn.request(
+                "POST",
+                "/frame",
+                body=jpeg,
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "X-Bridge-Token": self.token,
+                    "Content-Type": "image/jpeg",
+                },
+            )
+            r5 = conn.getresponse()
+            r5.read()
+            self.assertEqual(r5.status, 204)
+        finally:
+            conn.close()
+
+    def test_trycloudflare_url_extraction_and_cli_flags(self) -> None:
+        import sys
+        from unittest import mock
+
+        sample_log = "2026-12-10T00:40:00Z INF |  https://happy-slalom-demo.trycloudflare.com  |"
+        self.assertEqual(
+            camera_bridge.extract_trycloudflare_url(sample_log),
+            "https://happy-slalom-demo.trycloudflare.com",
+        )
+        self.assertIsNone(camera_bridge.extract_trycloudflare_url("INF Starting tunnel..."))
+
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["camera_bridge.py", "--tunnel", "--https-port", "9443", "--no-qr"],
+        ):
+            args = camera_bridge.parse_args()
+            self.assertTrue(args.tunnel)
+            self.assertEqual(args.https_port, 9443)
+            self.assertTrue(args.no_qr)
+
+    def test_terminal_qr_renderer_utf8_and_cp932_fallback(self) -> None:
+        url = "https://happy-slalom-demo.trycloudflare.com/?token=abc123"
+        qr_utf8 = render_terminal_qr(url, encoding="utf-8")
+        self.assertTrue(any(ch in qr_utf8 for ch in ("█", "▀", "▄")))
+        self.assertGreater(len(qr_utf8.splitlines()), 10)
+
+        qr_cp932 = render_terminal_qr(url, encoding="cp932")
+        # Must encode cleanly to Shift-JIS/cp932 without UnicodeEncodeError
+        qr_cp932.encode("cp932")
+        self.assertIn("##", qr_cp932)
 
 
 if __name__ == "__main__":
