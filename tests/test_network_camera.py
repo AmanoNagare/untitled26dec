@@ -164,6 +164,9 @@ class TestNetworkCameraBridge(unittest.TestCase):
         self.assertIn("/client-log", html)
         self.assertIn("toBlob_timeout", html)
         self.assertIn("pingServer", html)
+        self.assertIn("X-Client-Seq", html)
+        self.assertIn('id="qualityPreset"', html)
+        self.assertIn('"/control"', html)
 
 
 class TestSelfSignedHttpsAndDualBridge(unittest.TestCase):
@@ -502,6 +505,138 @@ class TestTunnelTokenAuthAndHelpers(unittest.TestCase):
                 t_https.join(timeout=2.0)
 
             self.assertTrue(any(cat == "TLS-ERROR" for cat, _ in captured))
+
+    def test_out_of_order_pipelined_client_seq_frames_are_ignored(self) -> None:
+        buf = camera_bridge.LatestFrameBuffer()
+        seq1 = buf.update(b"frame-10", client_session="sessA", client_seq=10)
+        self.assertEqual(seq1, 1)
+        # Older out-of-order frame from same session must be ignored
+        seq_stale = buf.update(b"frame-08", client_session="sessA", client_seq=8)
+        self.assertEqual(seq_stale, 1)
+        self.assertEqual(buf.get_latest()[0], b"frame-10")
+
+        # Newer frame from same session updates normally
+        seq2 = buf.update(b"frame-11", client_session="sessA", client_seq=11)
+        self.assertEqual(seq2, 2)
+        self.assertEqual(buf.get_latest()[0], b"frame-11")
+
+        # New session with lower seq resets tracking and updates normally
+        seq3 = buf.update(b"frame-new-1", client_session="sessB", client_seq=1)
+        self.assertEqual(seq3, 3)
+        self.assertEqual(buf.get_latest()[0], b"frame-new-1")
+
+    def test_control_endpoint_auto_launches_and_stops_game_and_suppresses_trailing_frame(self) -> None:
+        class _FakeProc:
+            def __init__(self, cmd: list[str]) -> None:
+                self.cmd = cmd
+                self.pid = 4242
+                self._alive = True
+
+            def poll(self) -> int | None:
+                return None if self._alive else 0
+
+            def terminate(self) -> None:
+                self._alive = False
+
+            def kill(self) -> None:
+                self._alive = False
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                self._alive = False
+                return 0
+
+        spawned: list[_FakeProc] = []
+
+        def fake_spawn(cmd: list[str]) -> _FakeProc:
+            proc = _FakeProc(cmd)
+            spawned.append(proc)
+            return proc
+
+        controller = camera_bridge.GameProcessController(
+            f"http://127.0.0.1:{self.port}",
+            verbose_logs=False,
+            spawn_fn=fake_spawn,
+        )
+        self.server.game_controller = controller
+
+        img = np.full((120, 160, 3), (40, 200, 40), dtype=np.uint8)
+        jpeg = camera_sender.encode_frame_jpeg(img, max_width=160, quality=80)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+        try:
+            # 1) Unauthorized proxied /control -> 403
+            conn.request(
+                "POST",
+                "/control",
+                body=json.dumps({"action": "start"}).encode("utf-8"),
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "Content-Type": "application/json",
+                },
+            )
+            r0 = conn.getresponse()
+            r0.read()
+            self.assertEqual(r0.status, 403)
+            self.assertEqual(len(spawned), 0)
+
+            # 2) Authorized start -> launches game once
+            conn.request(
+                "POST",
+                "/control",
+                body=json.dumps({"action": "start"}).encode("utf-8"),
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "X-Bridge-Token": self.token,
+                    "Content-Type": "application/json",
+                },
+            )
+            r1 = conn.getresponse()
+            info1 = json.loads(r1.read().decode("utf-8"))
+            self.assertEqual(r1.status, 200)
+            self.assertTrue(info1["game_running"])
+            self.assertEqual(len(spawned), 1)
+            self.assertIn("--network-cam", spawned[0].cmd)
+
+            # 3) Authorized stop -> stops game
+            conn.request(
+                "POST",
+                "/control",
+                body=json.dumps({"action": "stop"}).encode("utf-8"),
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "X-Bridge-Token": self.token,
+                    "Content-Type": "application/json",
+                },
+            )
+            r2 = conn.getresponse()
+            info2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(r2.status, 200)
+            self.assertFalse(info2["game_running"])
+            self.assertFalse(controller.is_running)
+
+            # 4) Trailing in-flight POST /frame immediately after stop must NOT relaunch the game
+            conn.request(
+                "POST",
+                "/frame",
+                body=jpeg,
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "X-Bridge-Token": self.token,
+                    "Content-Type": "image/jpeg",
+                },
+            )
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 204)
+            self.assertFalse(controller.is_running)
+            self.assertEqual(len(spawned), 1)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
