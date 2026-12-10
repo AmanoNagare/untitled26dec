@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_left, bisect_right
 
 import pygame
@@ -15,9 +16,11 @@ from untitled26dec.domain.models import (
     COLOR_RIGHT_MAGENTA,
     COLOR_WHITE,
     MIN_LEAD_TIME_SEC,
+    FingerState,
     GateRuntime,
     GateSideRuntime,
     GateSideSpec,
+    HandSide,
     TunnelRuntime,
     blend_rgb,
     catmull_rom,
@@ -96,6 +99,59 @@ class CourseRenderMixin:
         inner_radius = max(1, int(round(border_radius * p)))
         fill_rect = pygame.Rect(cx - fill_hw, cy - fill_hh, fill_hw * 2, fill_hh * 2)
         pygame.draw.rect(surf, (*color, fill_alpha), fill_rect, border_radius=inner_radius)
+
+    @staticmethod
+    def _draw_judgement_zone_guides(
+        surf: pygame.Surface,
+        cx: int,
+        cy: int,
+        half_w: int,
+        half_h: int,
+        clean_ratio: float,
+        depth_alpha: float,
+        active_zone: str | None = None,
+    ) -> None:
+        """ノーツ枠内に緑（CLEAN）とオレンジ（NEAR）の正確な判定境界楕円を描画する。
+
+        Args:
+            surf: 描画先の透過オーバーレイ Surface。
+            cx: ノーツ中心 X 座標（ピクセル）。
+            cy: ノーツ中心 Y 座標（ピクセル）。
+            half_w: NEAR 判定外周（norm_dist=1.0）の半幅（ピクセル）。
+            half_h: NEAR 判定外周（norm_dist=1.0）の半高（ピクセル）。
+            clean_ratio: CLEAN 判定境界の正規化比率（ゲート 0.60 / トンネル 0.65）。
+            depth_alpha: 奥行きフェード用の透過係数 (0.0〜1.0)。
+            active_zone: 指の現在位置が示すライブゾーン（"clean" / "near" / "outside" / None）。
+        """
+        if half_w < 14 or half_h < 16:
+            return
+
+        # 1) 外周（norm_dist = 1.0）: オレンジ（NEAR）ゾーンの外側境界
+        outer_rect = pygame.Rect(cx - half_w, cy - half_h, half_w * 2, half_h * 2)
+        near_focused = active_zone == "near"
+        outer_w = 3 if near_focused else (2 if half_w >= 34 else 1)
+        outer_alpha = int(clamp((215 if near_focused else 135) * depth_alpha, 28, 240))
+        if near_focused:
+            # オレンジゾーン滞在時は外縁のオレンジ帯をうっすら強調して実感を高める
+            pygame.draw.ellipse(surf, (*COLOR_AMBER, int(clamp(52 * depth_alpha, 12, 64))), outer_rect)
+        pygame.draw.ellipse(surf, (*COLOR_AMBER, outer_alpha), outer_rect, width=outer_w)
+
+        # 2) 内側境界（norm_dist = clean_ratio）: 緑（CLEAN）とオレンジ（NEAR）の境界線
+        clean_hw = max(5, int(round(half_w * clean_ratio)))
+        clean_hh = max(6, int(round(half_h * clean_ratio)))
+        clean_rect = pygame.Rect(cx - clean_hw, cy - clean_hh, clean_hw * 2, clean_hh * 2)
+        clean_focused = active_zone == "clean"
+        inner_w = 3 if clean_focused else 2
+        inner_alpha = int(clamp((235 if clean_focused else 165) * depth_alpha, 36, 245))
+        if clean_focused:
+            pygame.draw.ellipse(surf, (*COLOR_EMERALD, int(clamp(56 * depth_alpha, 14, 72))), clean_rect)
+        pygame.draw.ellipse(surf, (*COLOR_EMERALD, inner_alpha), clean_rect, width=inner_w)
+
+        # 中央スイートスポットの基準点（十分手前で見やすいときのみ表示）
+        if half_w >= 26:
+            dot_col = COLOR_EMERALD if not near_focused else COLOR_AMBER
+            dot_alpha = int(clamp(180 * depth_alpha, 35, 210))
+            pygame.draw.circle(surf, (*dot_col, dot_alpha), (cx, cy), 3 if clean_focused else 2)
 
     def _draw_subtle_horizon(self, surf: pygame.Surface, w: int, h: int) -> None:
         """奥行き感の基準となる控えめな地平線と消失点マークを描画する。"""
@@ -307,6 +363,18 @@ class CourseRenderMixin:
             frame_w = (3 if boost < 0.3 else 4) if is_front else 1
             frame_col = blend_rgb(color, COLOR_WHITE, (0.28 + boost * 0.45) if is_front else 0.0)
             pygame.draw.rect(surf, (*frame_col, int(depth_a * 240)), rect, width=frame_w, border_radius=rad)
+            if is_front and tun_rt.judge == "pending":
+                live_zone = tun_rt.live_zone if dt_start <= 0.0 else None
+                self._draw_judgement_zone_guides(
+                    surf,
+                    cx,
+                    cy,
+                    hw,
+                    hh,
+                    SlalomGameEngine.TUNNEL_CLEAN_THRESHOLD,
+                    depth_a,
+                    active_zone=live_zone,
+                )
 
     def _draw_tunnels(
         self,
@@ -350,6 +418,7 @@ class CourseRenderMixin:
         now_perf: float,
         w: int,
         h: int,
+        fingers: dict[HandSide, FingerState] | None = None,
     ) -> None:
         """可視範囲にある全ゲートを O(log N + K) で抽出し、奥から手前へ描画する。
 
@@ -360,6 +429,7 @@ class CourseRenderMixin:
             now_perf: 判定後エフェクト・点滅用の現在時刻（秒）。
             w: 画面幅（ピクセル）。
             h: 画面高さ（ピクセル）。
+            fingers: 接近中ゲートの緑／オレンジ帯ライブ強調に使う現在指状態（任意）。
         """
         visible = self._get_visible_gates(
             engine, engine.elapsed - self.PAST_VISIBLE_SEC, engine.elapsed + lead_time
@@ -370,7 +440,10 @@ class CourseRenderMixin:
                 spec: GateSideSpec | None = getattr(gate_rt.spec, side)
                 side_rt: GateSideRuntime | None = getattr(gate_rt, side)
                 if spec is not None and side_rt is not None:
-                    self._draw_single_gate(surf, spec, side_rt, hand_color, dt, lead_time, now_perf, w, h)
+                    finger = fingers[side] if fingers is not None else None
+                    self._draw_single_gate(
+                        surf, spec, side_rt, hand_color, dt, lead_time, now_perf, w, h, finger=finger
+                    )
 
     @staticmethod
     def _resolve_gate_style(
@@ -423,8 +496,9 @@ class CourseRenderMixin:
         now_perf: float,
         w: int,
         h: int,
+        finger: FingerState | None = None,
     ) -> None:
-        """片手ゲート1つ分の枠・中心拡大フィルゲージ・判定後演出を描画する。"""
+        """片手ゲート1つ分の枠・中心拡大フィルゲージ・緑/オレンジ判定境界・判定後演出を描画する。"""
         sx, sy, scale = self._project(spec.x, spec.y, dt, lead_time)
         cx, cy = int(sx * w), int(sy * h)
         rx, ry = SlalomGameEngine.get_gate_radii(spec)
@@ -451,6 +525,23 @@ class CourseRenderMixin:
         if side_rt.judge == "pending":
             fill_prog = clamp(1.0 - (dt / lead_time), 0.0, 1.0)
             self._draw_center_fill_gauge(surf, cx, cy, half_w, half_h, fill_prog, hand_color, depth_alpha, rad)
+            live_zone: str | None = None
+            if finger is not None and finger.detected and finger.active and -0.10 <= dt <= 0.45:
+                norm_dist = math.hypot((finger.x - spec.x) / rx, (finger.y - spec.y) / ry)
+                if norm_dist <= SlalomGameEngine.CLEAN_THRESHOLD:
+                    live_zone = "clean"
+                elif norm_dist <= SlalomGameEngine.NEAR_THRESHOLD:
+                    live_zone = "near"
+            self._draw_judgement_zone_guides(
+                surf,
+                cx,
+                cy,
+                half_w,
+                half_h,
+                SlalomGameEngine.CLEAN_THRESHOLD,
+                depth_alpha,
+                active_zone=live_zone,
+            )
         elif side_rt.judge in ("clean", "near"):
             post_alpha = int((115 if side_rt.judge == "clean" else 95) * depth_alpha)
             if post_alpha > 2:

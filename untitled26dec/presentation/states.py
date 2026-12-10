@@ -260,7 +260,7 @@ class PlayingState(ScreenState):
         renderer._draw_subtle_horizon(overlay, w, h)
         renderer._draw_course_rails(overlay, engine, lead_time, w, h)
         renderer._draw_tunnels(overlay, engine, lead_time, now_perf, w, h)
-        renderer._draw_gates(overlay, engine, lead_time, now_perf, w, h)
+        renderer._draw_gates(overlay, engine, lead_time, now_perf, w, h, fingers=fingers)
         renderer._draw_lead_in_indicator(overlay, engine, fingers, now_perf, w, h)
         renderer._draw_effects(overlay, engine, now_perf, w, h)
         renderer._draw_finger_cursors(overlay, engine, fingers, w, h)
