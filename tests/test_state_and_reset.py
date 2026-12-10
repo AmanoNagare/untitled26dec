@@ -240,6 +240,90 @@ class TestStateTransitionsAndReset(unittest.TestCase):
             renderer.render(surf, cam, engine, fingers, 131.0, fps=60.0)
             self.assertEqual(surf.get_size(), (w, h))
 
+    def test_result_buttons_positioned_higher_for_comfortable_hand_reach(self) -> None:
+        engine = main.SlalomGameEngine("normal", initial_state="playing")
+        idle = {"left": main.FingerState(0, 0, False, False), "right": main.FingerState(0, 0, False, False)}
+        engine.update(idle, engine.start_perf + engine.stage.duration_sec + 1.0)
+        self.assertEqual(engine.state, "result")
+
+        btns = main.get_buttons_for_state(engine)
+        retry_btn = next(b for b in btns if b.button_id == "action:retry")
+        menu_btn = next(b for b in btns if b.button_id == "action:menu")
+
+        for btn in (retry_btn, menu_btn):
+            _, ry, _, rh = btn.rect
+            # Placed comfortably higher than the old 0.775 bottom placement and within the panel (<= 0.79)
+            self.assertLessEqual(ry, 0.70)
+            self.assertGreaterEqual(ry, 0.60)
+            self.assertLessEqual(ry + rh, 0.79)
+        # RETRY and MENU must remain horizontally non-overlapping
+        self.assertLess(retry_btn.rect[0] + retry_btn.rect[2], menu_btn.rect[0])
+
+    def test_gate_and_tunnel_render_clean_and_near_zone_boundaries(self) -> None:
+        renderer = main.SlalomRenderer()
+        w, h = 1280, 720
+
+        # 1) Approaching gate renders both emerald (CLEAN) and amber (NEAR) boundary pixels
+        gate_surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        spec = main.GateSideSpec(x=0.35, y=0.50, width=0.22)
+        side_rt = main.GateSideRuntime()
+        # Finger positioned in the orange (NEAR) ring (~0.80 normalized distance)
+        rx, _ = main.SlalomGameEngine.get_gate_radii(spec)
+        near_finger = main.FingerState(spec.x + rx * 0.80, spec.y, active=True, detected=True)
+        renderer._draw_single_gate(
+            gate_surf,
+            spec,
+            side_rt,
+            main.COLOR_LEFT_CYAN,
+            dt=0.15,
+            lead_time=2.0,
+            now_perf=10.0,
+            w=w,
+            h=h,
+            finger=near_finger,
+        )
+        rgb = pygame.surfarray.array3d(gate_surf)
+        alpha = pygame.surfarray.array_alpha(gate_surf)
+        visible = alpha > 20
+        # Emerald pixels have strong G > R + 60 and G > B + 20; Amber pixels have strong R > B + 120 and G > B + 60
+        has_green = bool(np.any(visible & (rgb[:, :, 1] > rgb[:, :, 0] + 60) & (rgb[:, :, 1] > rgb[:, :, 2] + 20)))
+        has_amber = bool(np.any(visible & (rgb[:, :, 0] > rgb[:, :, 2] + 120) & (rgb[:, :, 1] > rgb[:, :, 2] + 60)))
+        self.assertTrue(has_green, "Expected emerald CLEAN boundary ring on pending gate")
+        self.assertTrue(has_amber, "Expected amber NEAR boundary ring on pending gate")
+
+        # 2) Pending tunnel front ring renders both emerald and amber boundary pixels
+        tun_surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        tun_spec = main.TunnelSpec(
+            index=0,
+            start_time=2.0,
+            end_time=5.0,
+            side="right",
+            width=0.22,
+            path=[main.TunnelWaypoint(0.0, 0.68, 0.50), main.TunnelWaypoint(1.0, 0.68, 0.50)],
+        )
+        tun_rt = main.TunnelRuntime(spec=tun_spec, live_zone="near")
+        rings = renderer._sample_tunnel_rings(tun_rt, elapsed=2.5, lead_time=2.0, fade=1.0, w=w, h=h)
+        renderer._draw_tunnel_rings(
+            tun_surf,
+            tun_rt,
+            rings,
+            main.COLOR_RIGHT_MAGENTA,
+            main.COLOR_RIGHT_MAGENTA,
+            dt_start=-0.5,
+            lead_time=2.0,
+        )
+        trgb = pygame.surfarray.array3d(tun_surf)
+        talpha = pygame.surfarray.array_alpha(tun_surf)
+        tvis = talpha > 20
+        self.assertTrue(
+            bool(np.any(tvis & (trgb[:, :, 1] > trgb[:, :, 0] + 60) & (trgb[:, :, 1] > trgb[:, :, 2] + 20))),
+            "Expected emerald CLEAN boundary ring on tunnel front",
+        )
+        self.assertTrue(
+            bool(np.any(tvis & (trgb[:, :, 0] > trgb[:, :, 2] + 120) & (trgb[:, :, 1] > trgb[:, :, 2] + 60))),
+            "Expected amber NEAR boundary ring on tunnel front",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
