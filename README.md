@@ -80,7 +80,7 @@ Windows 環境では、コマンドを直接入力しなくても**同梱のス�
 > **補足オプション:**
 > - **Android + USB 接続（超低遅延・Firefox / DuckDuckGo 対応）:** USB デバッグ有効化後に `adb reverse tcp:8765 tcp:8765` を実行し、スマホブラウザで `http://localhost:8765` を開きます（`localhost` は HTTP でも全ブラウザでカメラ許可対象です）。
 > - **同じ Wi-Fi で複数人が同時起動した場合:** 通信先は「各 PC の LAN IP ＋ ポート番号」で区別されるため、別々の PC であれば同じポート（`8765` / `8766`）でも衝突しません。トンネルモードでも起動ごとに別ドメイン＋ワンタイムトークンが発行されます。
-> - **Cloudflare 側で `429` や DNS 反映待ちが出る場合:** `no_camera_tunnel.ps1` は既定で Cloudflare 失敗時に自動で **`localhost.run`（`*.lhr.life`、ワイルドカード DNS のため待機ゼロ）** へフォールバックします。最初から `localhost.run` を使いたい場合は `.\no_camera_tunnel.ps1 -Provider localhost.run` を実行できます。
+> - **Cloudflare 側で `429` や DNS 反映待ちが出る場合:** `no_camera_tunnel.ps1` は既定（`-Provider auto`）でまずワイルドカード DNS で即解決する **`localhost.run`（`*.app.lhr.life`）** を使い、SSH ポート 22 が塞がれている環境では自動で Cloudflare Quick Tunnel へフォールバックします（明示切替: `-Provider localhost.run` / `-Provider cloudflare`）。
 > - **接続ログ＆トラブルシューティング:** スマホからアクセスすると、**PC ターミナル側**（`[CONNECT]` / `[TLS-ERROR]` / `[PHONE]` / `[STREAM]` / `[TUNNEL]`）と**スマホ画面内のデバッグログ欄**（`Ping` / `Copy` ボタン付き）の両方に接続状態がリアルタイム表示されます。スマホで URL を開いても PC ターミナルに 1 行もログが出ない場合は、Windows ファイアウォールや Wi-Fi の端末間通信制限で通信が届いていないため `no_camera_tunnel.bat` をお試しください。
 > - **独自証明書で起動する場合:** `no_camera_install.ps1 -Cert cert.pem -Key key.pem` を指定できます。
 > - **カメラ付き別 PC から映像を送る場合:** 別 PC 側で `camera_sender.py` を使うと、PC の Web カメラ映像（または `--dummy` テストパターン）を中継サーバーへ送信できます。

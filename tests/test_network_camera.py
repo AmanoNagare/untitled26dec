@@ -388,8 +388,14 @@ class TestTunnelTokenAuthAndHelpers(unittest.TestCase):
             "https://demo.trycloudflare.com/?token=abc123",
         )
         self.assertEqual(
-            camera_bridge.extract_localhost_run_url("abcd1234.lhr.life tunneled with tls termination, https://abcd1234.lhr.life"),
-            "https://abcd1234.lhr.life",
+            camera_bridge.extract_localhost_run_url("87f62caa7283d7.app.lhr.life tunneled with tls termination, https://87f62caa7283d7.app.lhr.life"),
+            "https://87f62caa7283d7.app.lhr.life",
+        )
+        self.assertEqual(
+            camera_bridge.extract_localhost_run_url(
+                json.dumps({"type": "run.localhost.tunnel.registered", "data": {"address": "87f62caa7283d7.app.lhr.life"}})
+            ),
+            "https://87f62caa7283d7.app.lhr.life",
         )
         self.assertIsNone(camera_bridge.extract_localhost_run_url("https://admin.localhost.run/docs"))
 

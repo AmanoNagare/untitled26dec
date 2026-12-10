@@ -30,7 +30,7 @@ from untitled26dec.infrastructure.terminal_qr import render_terminal_qr
 from untitled26dec.infrastructure.tls_certs import ensure_self_signed_cert
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
-_LOCALHOSTRUN_RE = re.compile(r"https://[a-z0-9-]+\.(?:lhr\.life|lhr\.rocks)", re.IGNORECASE)
+_LOCALHOSTRUN_RE = re.compile(r"https://[a-z0-9.-]+\.(?:lhr\.life|lhr\.rocks)", re.IGNORECASE)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _PUBLIC_ICON_PATHS = ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png")
 _PROXY_HEADERS = (
@@ -808,8 +808,19 @@ def extract_trycloudflare_url(text: str) -> str | None:
 
 
 def extract_localhost_run_url(text: str) -> str | None:
-    """localhost.run の出力行から *.lhr.life / *.lhr.rocks の公開 HTTPS URL を抽出する。"""
-    match = _LOCALHOSTRUN_RE.search(text)
+    """localhost.run の JSON またはテキスト出力から公開 HTTPS URL を抽出する。"""
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, dict):
+                addr = str(data.get("address", "")).strip()
+                if addr and "." in addr and "admin.localhost.run" not in addr:
+                    return addr if addr.startswith("https://") else f"https://{addr}"
+        except json.JSONDecodeError:
+            pass
+    match = _LOCALHOSTRUN_RE.search(stripped)
     return match.group(0) if match else None
 
 
@@ -1026,6 +1037,9 @@ class LocalhostRunTunnel:
             "-R",
             f"80:127.0.0.1:{local_port}",
             "nokey@localhost.run",
+            "--",
+            "--output",
+            "json",
         ]
         self._url_ready.clear()
         self._public_url = None
@@ -1369,7 +1383,25 @@ def main() -> int:
             raw_tunnel_url: str | None = None
             last_tunnel_err: Exception | None = None
 
-            if provider in ("auto", "cloudflare"):
+            if provider in ("auto", "localhost.run"):
+                ssh_bin = shutil.which("ssh")
+                if ssh_bin is not None:
+                    print("Starting localhost.run SSH Tunnel (instant wildcard HTTPS *.lhr.life)...")
+                    lhr_tunnel = LocalhostRunTunnel(Path(ssh_bin), verbose_logs=verbose_logs)
+                    try:
+                        raw_tunnel_url = lhr_tunnel.start(actual_port)
+                        tunnel = lhr_tunnel
+                    except Exception as exc:
+                        last_tunnel_err = exc
+                        if provider == "auto":
+                            log_event(
+                                "TUNNEL",
+                                "localhost.run SSH tunnel unavailable; falling back to Cloudflare Quick Tunnel...",
+                            )
+                elif provider == "localhost.run":
+                    last_tunnel_err = RuntimeError("OpenSSH 'ssh' executable was not found in PATH.")
+
+            if raw_tunnel_url is None and provider in ("auto", "cloudflare"):
                 binary = find_cloudflared_binary(args.cloudflared)
                 if binary is not None:
                     print("Starting Cloudflare Quick Tunnel (trusted HTTPS for Firefox / DuckDuckGo / Safari)...")
@@ -1379,8 +1411,6 @@ def main() -> int:
                         tunnel = cf_tunnel
                     except Exception as exc:
                         last_tunnel_err = exc
-                        if provider == "auto":
-                            log_event("TUNNEL", "Cloudflare Quick Tunnel unavailable (429/timeout); trying localhost.run fallback...")
                 elif provider == "cloudflare":
                     print(
                         "[Error] cloudflared was not found.\n"
@@ -1391,19 +1421,6 @@ def main() -> int:
                         https_server.shutdown()
                         https_server.server_close()
                     return 1
-
-            if raw_tunnel_url is None and provider in ("auto", "localhost.run"):
-                ssh_bin = shutil.which("ssh")
-                if ssh_bin is not None:
-                    print("Starting localhost.run SSH Tunnel (instant wildcard HTTPS *.lhr.life)...")
-                    lhr_tunnel = LocalhostRunTunnel(Path(ssh_bin), verbose_logs=verbose_logs)
-                    try:
-                        raw_tunnel_url = lhr_tunnel.start(actual_port)
-                        tunnel = lhr_tunnel
-                    except Exception as exc:
-                        last_tunnel_err = exc
-                elif provider == "localhost.run":
-                    last_tunnel_err = RuntimeError("OpenSSH 'ssh' executable was not found in PATH.")
 
             if raw_tunnel_url is None:
                 print(f"[Error] {last_tunnel_err or 'Failed to start HTTPS tunnel.'}")
