@@ -7,6 +7,7 @@ param(
     [switch]$NoHttps,
     [switch]$Tunnel,
     [switch]$NoQr,
+    [switch]$NoAutoPlay,
     [switch]$SkipInstall
 )
 
@@ -114,13 +115,21 @@ if ($Tunnel) {
 Write-Host "================================================" -ForegroundColor Green
 Write-Host "1) Scan the QR code or open the HTTPS URL shown below on your smartphone browser, then tap 'Start Camera'."
 if (-not $Tunnel) {
-    Write-Host "   * Using Firefox (Android) or DuckDuckGo? Run no_camera_tunnel.bat (or -Tunnel) for zero-warning trusted HTTPS."
+    Write-Host "   * Using Firefox (Android) or DuckDuckGo? Run no_camera_tunnel.bat / .ps1 (or -Tunnel) for zero-warning trusted HTTPS."
 }
-Write-Host "2) Keep this window open, then launch Untitled26Dec with: play_no_camera.bat (or play_no_camera.ps1)"
+if ($NoAutoPlay) {
+    Write-Host "2) Press [P] in this window (or run play_no_camera.bat) to launch Untitled26Dec."
+} else {
+    Write-Host "2) Auto-Play ON: tapping 'Start Camera' launches Untitled26Dec automatically; 'Stop' closes it."
+    Write-Host "   (You can also press [P] to launch, [S] to stop the game, or [Q] to quit.)"
+}
 Write-Host ""
 
 Set-Location -LiteralPath $ProjectDir
 $bridgeArgs = @("run", "python", "camera_bridge.py", "--host", $BindHost, "--port", "$Port", "--https-port", "$HttpsPort")
+if (-not $NoAutoPlay) {
+    $bridgeArgs += "--auto-play"
+}
 if (-not [string]::IsNullOrWhiteSpace($Cert)) {
     $bridgeArgs += @("--cert", $Cert)
 }

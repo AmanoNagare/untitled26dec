@@ -11,9 +11,11 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -78,21 +80,38 @@ def summarize_user_agent(ua: str) -> str:
 
 
 class LatestFrameBuffer:
-    """最新 JPEG フレーム1枚のみを保持するスレッドセーフなバッファ（遅延滞留ゼロ）。"""
+    """最新 JPEG フレーム1枚のみを保持するスレッドセーフなバッファ（遅延滞留・逆順反映ゼロ）。"""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._jpeg: bytes | None = None
         self._seq: int = 0
         self._updated_at: float = 0.0
+        self._last_client_session: str = ""
+        self._last_client_seq: int = 0
 
-    def update(self, jpeg_bytes: bytes) -> int:
+    def update(
+        self,
+        jpeg_bytes: bytes,
+        *,
+        client_session: str = "",
+        client_seq: int | None = None,
+    ) -> int:
         """最新フレームを上書き保存し、待機中クライアントへ即時通知する。
+
+        並列パイプライン送信で古いフレームが後から届いた場合は破棄して逆戻りを防ぐ。
 
         Args:
             jpeg_bytes: 送信側から受け取った JPEG 圧縮済みバイト列。
+            client_session: 送信元セッション識別子（任意）。
+            client_seq: 送信元が採番した単調増加シーケンス番号（任意）。
         """
         with self._cond:
+            if client_seq is not None:
+                if client_session == self._last_client_session and client_seq <= self._last_client_seq:
+                    return self._seq
+                self._last_client_session = client_session
+                self._last_client_seq = client_seq
             self._jpeg = jpeg_bytes
             self._seq += 1
             self._updated_at = time.time()
@@ -159,8 +178,83 @@ class StreamStatsTracker:
             log_event("STREAM", msg)
 
 
+class GameProcessController:
+    """カメラ開始／停止やキーボード [P]/[S] に連動して Untitled26Dec 本体を自動起動・終了する管理クラス。"""
+
+    def __init__(
+        self,
+        local_url: str,
+        *,
+        project_dir: Path | None = None,
+        verbose_logs: bool = True,
+        spawn_fn: Callable[[list[str]], Any] | None = None,
+    ) -> None:
+        self._local_url = local_url
+        self._project_dir = project_dir if project_dir is not None else Path(__file__).resolve().parent
+        self._verbose_logs = verbose_logs
+        self._spawn_fn = spawn_fn
+        self._lock = threading.Lock()
+        self._proc: Any = None
+        self._suppress_frame_autostart_until: float = 0.0
+
+    @property
+    def is_running(self) -> bool:
+        """ゲーム本体プロセスが現在稼働中なら True を返す。"""
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def _build_command(self) -> list[str]:
+        """Untitled26Dec 本体をネットワークカメラモードで起動するコマンド列を返す。"""
+        main_script = self._project_dir / "main.py"
+        return [
+            sys.executable,
+            str(main_script),
+            "--network-cam",
+            "--network-url",
+            self._local_url,
+        ]
+
+    def start(self, trigger: str = "manual", *, from_frame: bool = False) -> bool:
+        """ゲーム本体が未起動であれば自動起動する。"""
+        with self._lock:
+            if from_frame and time.monotonic() < self._suppress_frame_autostart_until:
+                return False
+            if self._proc is not None and self._proc.poll() is None:
+                return False
+            cmd = self._build_command()
+            if self._spawn_fn is not None:
+                self._proc = self._spawn_fn(cmd)
+            else:
+                self._proc = subprocess.Popen(cmd, cwd=str(self._project_dir))
+            pid = getattr(self._proc, "pid", None)
+        if self._verbose_logs:
+            log_event("AUTOPLAY", f"Launched Untitled26Dec (trigger={trigger}, pid={pid})")
+        return True
+
+    def stop(self, trigger: str = "manual") -> bool:
+        """稼働中のゲーム本体プロセスを安全に終了する。"""
+        with self._lock:
+            # 停止直後に遅延到着した残りフレームで誤って再起動しないよう短い猶予を設ける
+            self._suppress_frame_autostart_until = time.monotonic() + 2.5
+            proc = self._proc
+            self._proc = None
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except OSError:
+            pass
+        if self._verbose_logs:
+            log_event("AUTOPLAY", f"Stopped Untitled26Dec (trigger={trigger})")
+        return True
+
+
 class CameraBridgeHTTPServer(ThreadingHTTPServer):
-    """共有の LatestFrameBuffer・認証トークン・非ブロッキング TLS・診断ログを保持するサーバー。"""
+    """共有の LatestFrameBuffer・認証トークン・非ブロッキング TLS・自動起動制御を保持するサーバー。"""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -177,6 +271,7 @@ class CameraBridgeHTTPServer(ThreadingHTTPServer):
         scheme_label: str = "HTTP",
         verbose_logs: bool = True,
         stats_tracker: StreamStatsTracker | None = None,
+        game_controller: GameProcessController | None = None,
     ) -> None:
         self.frame_buffer = frame_buffer if frame_buffer is not None else LatestFrameBuffer()
         self.access_token = access_token or None
@@ -187,6 +282,7 @@ class CameraBridgeHTTPServer(ThreadingHTTPServer):
         self.stats_tracker = (
             stats_tracker if stats_tracker is not None else StreamStatsTracker(enabled=verbose_logs)
         )
+        self.game_controller = game_controller
         super().__init__(server_address, handler_cls)
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
@@ -425,6 +521,48 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
         )
         self._send_bytes(HTTPStatus.NO_CONTENT, "", b"")
 
+    def _handle_control(self) -> None:
+        """スマホ側 Start / Stop ボタンからの制御信号 (POST /control) でゲーム本体を連動制御する。"""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+
+        if length <= 0 or length > self.MAX_CLIENT_LOG_BYTES:
+            self.close_connection = True
+            self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"", {"Connection": "close"})
+            return
+
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"")
+            return
+
+        action = str(payload.get("action", "")).strip().lower()
+        controller = self._bridge_server.game_controller
+        if action not in ("start", "stop"):
+            self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"")
+            return
+
+        self._emit_log("CONTROL", f"action={action} from {self._client_descriptor()}")
+        if controller is not None:
+            if action == "start":
+                controller.start(trigger=f"phone:{action}")
+            else:
+                controller.stop(trigger=f"phone:{action}")
+
+        resp_body = json.dumps(
+            {
+                "status": "ok",
+                "action": action,
+                "auto_play": controller is not None,
+                "game_running": controller.is_running if controller is not None else False,
+            }
+        ).encode("utf-8")
+        self._send_bytes(HTTPStatus.OK, "application/json", resp_body)
+
     def do_GET(self) -> None:
         """パスに応じてモバイル UI・ヘルスチェック・単発 JPEG・MJPEG ストリームへ振り分ける。"""
         if not self._is_authorized():
@@ -446,7 +584,7 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
             self._send_bytes(HTTPStatus.NOT_FOUND, "", b"")
 
     def do_POST(self) -> None:
-        """POST /frame（JPEG フレーム）および POST /client-log（ブラウザ診断ログ）を処理する。"""
+        """POST /frame（JPEG フレーム）・POST /control（開始/停止）・POST /client-log を処理する。"""
         if not self._is_authorized():
             self._send_forbidden()
             return
@@ -454,6 +592,9 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/client-log":
             self._handle_client_log()
+            return
+        if path == "/control":
+            self._handle_control()
             return
 
         if path != "/frame":
@@ -472,8 +613,17 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
             return
 
         data = self.rfile.read(length)
-        seq = self._buffer.update(data)
+        raw_client_seq = (self.headers.get("X-Client-Seq") or "").strip()
+        try:
+            client_seq = int(raw_client_seq) if raw_client_seq else None
+        except ValueError:
+            client_seq = None
+        client_session = (self.headers.get("X-Client-Session") or "").strip()
+
+        seq = self._buffer.update(data, client_session=client_session, client_seq=client_seq)
         self._bridge_server.stats_tracker.record_frame(self._client_descriptor(), len(data))
+        if self._bridge_server.game_controller is not None:
+            self._bridge_server.game_controller.start(trigger="first_frame", from_frame=True)
         self._send_bytes(HTTPStatus.NO_CONTENT, "", b"", {"X-Frame-Seq": str(seq)})
 
 
@@ -639,6 +789,7 @@ def create_bridge_server(
     https_port: int | None = None,
     verbose_logs: bool = False,
     stats_tracker: StreamStatsTracker | None = None,
+    game_controller: GameProcessController | None = None,
 ) -> CameraBridgeHTTPServer:
     """カメラブリッジ HTTP（または非ブロッキング TLS 付き HTTPS）サーバーを生成する。
 
@@ -652,6 +803,7 @@ def create_bridge_server(
         https_port: HTTP ページから案内する対向 HTTPS ポート番号（任意）。
         verbose_logs: 接続・TLS・スマホ診断ログを標準出力へ出すか。
         stats_tracker: HTTP/HTTPS 間で共有するフレーム受信統計トラッカー（任意）。
+        game_controller: Start/Stop に連動してゲーム本体を起動・終了するコントローラ（任意）。
     """
     ssl_ctx: ssl.SSLContext | None = None
     scheme_label = "HTTP"
@@ -670,6 +822,7 @@ def create_bridge_server(
         scheme_label=scheme_label,
         verbose_logs=verbose_logs,
         stats_tracker=stats_tracker,
+        game_controller=game_controller,
     )
 
 
@@ -742,6 +895,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Suppress live connection and phone diagnostic logs.",
     )
+    parser.add_argument(
+        "--auto-play",
+        action="store_true",
+        help="Auto-launch Untitled26Dec when Start Camera is tapped (and stop on Stop), plus [P]/[S]/[Q] keys.",
+    )
     return parser.parse_args()
 
 
@@ -754,6 +912,7 @@ def _start_auto_https_server(
     access_token: str | None,
     verbose_logs: bool,
     stats_tracker: StreamStatsTracker,
+    game_controller: GameProcessController | None,
 ) -> tuple[CameraBridgeHTTPServer | None, threading.Thread | None]:
     """LAN ブラウザ向けに自己署名証明書付き HTTPS サーバーを副待受で起動する。"""
     try:
@@ -774,6 +933,7 @@ def _start_auto_https_server(
                 access_token=access_token,
                 verbose_logs=verbose_logs,
                 stats_tracker=stats_tracker,
+                game_controller=game_controller,
             )
             break
         except OSError as exc:
@@ -786,6 +946,39 @@ def _start_auto_https_server(
     thread = threading.Thread(target=https_server.serve_forever, daemon=True)
     thread.start()
     return https_server, thread
+
+
+def _start_terminal_hotkey_listener(
+    game_controller: GameProcessController,
+    on_quit: Callable[[], None],
+    stop_event: threading.Event,
+) -> threading.Thread | None:
+    """Windows コンソール上で [P] 起動・[S] 停止・[Q] 終了キーを非同期監視する。"""
+    if sys.platform != "win32" or not sys.stdin.isatty():
+        return None
+
+    def _loop() -> None:
+        import msvcrt
+
+        while not stop_event.is_set():
+            if msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                key = ch.lower()
+                if key == "p":
+                    if not game_controller.start(trigger="keyboard:P"):
+                        log_event("AUTOPLAY", "Untitled26Dec is already running.")
+                elif key == "s":
+                    if not game_controller.stop(trigger="keyboard:S"):
+                        log_event("AUTOPLAY", "Untitled26Dec is not currently running.")
+                elif key == "q":
+                    log_event("AUTOPLAY", "Quit requested via keyboard [Q].")
+                    on_quit()
+                    return
+            stop_event.wait(0.08)
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    return thread
 
 
 def main() -> int:
@@ -819,6 +1012,11 @@ def main() -> int:
     )
     actual_port = primary_server.server_address[1]
 
+    local_game_url = f"{primary_scheme}://127.0.0.1:{actual_port}"
+    manual_controller = GameProcessController(local_game_url, verbose_logs=verbose_logs)
+    auto_controller = manual_controller if args.auto_play else None
+    primary_server.game_controller = auto_controller
+
     if args.cert is None and not args.no_https:
         https_server, https_thread = _start_auto_https_server(
             host=args.host,
@@ -829,6 +1027,7 @@ def main() -> int:
             access_token=access_token,
             verbose_logs=verbose_logs,
             stats_tracker=shared_stats,
+            game_controller=auto_controller,
         )
         if https_server is not None:
             actual_https_port = https_server.server_address[1]
@@ -906,20 +1105,34 @@ def main() -> int:
     print("")
     print("  1) Open the URL / QR code above on your phone browser and tap 'Start Camera'.")
     if not tunnel_url:
-        print("     * For Firefox (Android) / DuckDuckGo: use no_camera_tunnel.bat (or --tunnel)")
+        print("     * For Firefox (Android) / DuckDuckGo: use no_camera_tunnel.bat / .ps1 (or --tunnel)")
         print(f"       or Android USB: adb reverse tcp:{actual_port} tcp:{actual_port} -> http://localhost:{actual_port}")
-    print("  2) Keep this window open, then launch Untitled26Dec with: play_no_camera.bat")
+    if args.auto_play:
+        print("  2) Auto-Play ON: tapping 'Start Camera' launches Untitled26Dec; 'Stop' closes it.")
+        print("     Keyboard shortcuts here: [P] Launch game  |  [S] Stop game  |  [Q] Quit all")
+    else:
+        print("  2) Press [P] here to launch Untitled26Dec (or run play_no_camera.bat).")
+        print("     Keyboard shortcuts here: [P] Launch game  |  [S] Stop game  |  [Q] Quit all")
     print("  3) Live connection & phone diagnostic logs will appear below:")
     print("     (If NOTHING appears here when opening the URL on your phone,")
     print("      your phone could not reach this PC — check Windows Firewall / Wi-Fi / Tunnel.)")
-    print("  Press Ctrl+C to stop.")
+    print("  Press [Q] or Ctrl+C to stop.")
     print("============================================================")
+
+    hotkey_stop = threading.Event()
+    _start_terminal_hotkey_listener(
+        manual_controller,
+        on_quit=lambda: threading.Thread(target=primary_server.shutdown, daemon=True).start(),
+        stop_event=hotkey_stop,
+    )
 
     try:
         primary_server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping Untitled26Dec Camera Bridge Server...")
     finally:
+        hotkey_stop.set()
+        manual_controller.stop(trigger="bridge_shutdown")
         if tunnel is not None:
             tunnel.stop()
         primary_server.server_close()
