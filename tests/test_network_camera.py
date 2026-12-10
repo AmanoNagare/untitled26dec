@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.client
 import ipaddress
 import json
 import socket
 import ssl
+import struct
 import tempfile
 import threading
 import time
@@ -167,6 +170,9 @@ class TestNetworkCameraBridge(unittest.TestCase):
         self.assertIn("X-Client-Seq", html)
         self.assertIn('id="qualityPreset"', html)
         self.assertIn('"/control"', html)
+        self.assertIn("willReadFrequently", html)
+        self.assertIn("new WebSocket(wsUrl)", html)
+        self.assertIn("if (usedDataUrlFallback", html)
 
 
 class TestSelfSignedHttpsAndDualBridge(unittest.TestCase):
@@ -637,6 +643,102 @@ class TestTunnelTokenAuthAndHelpers(unittest.TestCase):
             self.assertEqual(len(spawned), 1)
         finally:
             conn.close()
+
+    def test_public_icon_paths_return_204_without_token(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+        try:
+            for icon_path in ("/favicon.ico", "/apple-touch-icon.png"):
+                conn.request(
+                    "GET",
+                    icon_path,
+                    headers={
+                        "Host": "demo.trycloudflare.com",
+                        "CF-Connecting-IP": "203.0.113.10",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 204, icon_path)
+        finally:
+            conn.close()
+
+    def test_websocket_binary_frame_streaming_ping_pong_and_auth(self) -> None:
+        # 1) Unmask helper preserves leading zero bytes and arbitrary lengths
+        mask = b"\x37\xfa\x21\x3d"
+        raw = b"\x00\x01\x02hello-jpeg-bytes!"
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
+        self.assertEqual(camera_bridge._unmask_ws_payload(masked, mask), raw)
+
+        def build_client_ws_frame(opcode: int, payload: bytes) -> bytes:
+            mkey = b"\x12\x34\x56\x78"
+            hdr = bytearray([0x80 | (opcode & 0x0F)])
+            n = len(payload)
+            if n < 126:
+                hdr.append(0x80 | n)
+            elif n < 65536:
+                hdr.append(0x80 | 126)
+                hdr.extend(struct.pack("!H", n))
+            else:
+                hdr.append(0x80 | 127)
+                hdr.extend(struct.pack("!Q", n))
+            hdr.extend(mkey)
+            masked_body = bytes(b ^ mkey[i % 4] for i, b in enumerate(payload))
+            return bytes(hdr) + masked_body
+
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + camera_bridge._WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+
+        # 2) Proxied WebSocket without token -> 403 Forbidden
+        with socket.create_connection(("127.0.0.1", self.port), timeout=3.0) as s_denied:
+            req = (
+                "GET /ws HTTP/1.1\r\n"
+                "Host: demo.trycloudflare.com\r\n"
+                "CF-Connecting-IP: 203.0.113.10\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            s_denied.sendall(req)
+            resp_head = s_denied.recv(512).decode("ascii", errors="replace")
+            self.assertIn("403", resp_head)
+
+        # 3) Authorized WebSocket -> 101 Switching Protocols, Ping->Pong, Binary JPEG frame stored
+        img = np.full((120, 160, 3), (220, 40, 20), dtype=np.uint8)
+        jpeg = camera_sender.encode_frame_jpeg(img, max_width=160, quality=85)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=3.0) as s_ws:
+            req = (
+                f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                "Host: demo.trycloudflare.com\r\n"
+                "CF-Connecting-IP: 203.0.113.10\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            s_ws.sendall(req)
+            handshake = s_ws.recv(1024).decode("ascii", errors="replace")
+            self.assertIn("101 Switching Protocols", handshake)
+            self.assertIn(expected_accept, handshake)
+
+            # Ping -> expects Pong
+            s_ws.sendall(build_client_ws_frame(0x9, b"hi"))
+            pong = s_ws.recv(16)
+            self.assertEqual(pong, b"\x8a\x02hi")
+
+            # Send binary JPEG frame and close cleanly
+            s_ws.sendall(build_client_ws_frame(0x2, jpeg))
+            s_ws.sendall(build_client_ws_frame(0x8, b""))
+
+        deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < deadline:
+            latest, _, _ = self.server.frame_buffer.get_latest()
+            if latest == jpeg:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.server.frame_buffer.get_latest()[0], jpeg)
 
 
 if __name__ == "__main__":
