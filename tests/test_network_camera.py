@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import socket
 import ssl
 import tempfile
 import threading
@@ -13,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from cryptography import x509
 import numpy as np
@@ -158,6 +160,10 @@ class TestNetworkCameraBridge(unittest.TestCase):
         self.assertIn('data-https-port="8766"', html)
         self.assertIn('data-require-token="true"', html)
         self.assertIn("no_camera_tunnel.bat", html)
+        self.assertIn('id="debugLog"', html)
+        self.assertIn("/client-log", html)
+        self.assertIn("toBlob_timeout", html)
+        self.assertIn("pingServer", html)
 
 
 class TestSelfSignedHttpsAndDualBridge(unittest.TestCase):
@@ -389,6 +395,113 @@ class TestTunnelTokenAuthAndHelpers(unittest.TestCase):
         # Must encode cleanly to Shift-JIS/cp932 without UnicodeEncodeError
         qr_cp932.encode("cp932")
         self.assertIn("##", qr_cp932)
+
+    def test_client_log_endpoint_auth_and_pc_logging(self) -> None:
+        self.server.verbose_logs = True
+        captured: list[tuple[str, str]] = []
+        with mock.patch.object(camera_bridge, "log_event", side_effect=lambda cat, msg: captured.append((cat, msg))):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+            try:
+                body = json.dumps(
+                    {"level": "info", "event": "page_loaded", "detail": "secure=true mediaDevices=true"}
+                ).encode("utf-8")
+                # Unauthorized proxied request -> 403
+                conn.request(
+                    "POST",
+                    "/client-log",
+                    body=body,
+                    headers={
+                        "Host": "demo.trycloudflare.com",
+                        "CF-Connecting-IP": "203.0.113.42",
+                        "Content-Type": "application/json",
+                        "User-Agent": "Mozilla/5.0 (Linux; Android 14) DuckDuckGo/5",
+                    },
+                )
+                r1 = conn.getresponse()
+                r1.read()
+                self.assertEqual(r1.status, 403)
+
+                # Authorized proxied request -> 204 and logged to PC terminal with DuckDuckGo/Android label
+                conn.request(
+                    "POST",
+                    "/client-log",
+                    body=body,
+                    headers={
+                        "Host": "demo.trycloudflare.com",
+                        "CF-Connecting-IP": "203.0.113.42",
+                        "X-Bridge-Token": self.token,
+                        "Content-Type": "application/json",
+                        "User-Agent": "Mozilla/5.0 (Linux; Android 14) DuckDuckGo/5",
+                    },
+                )
+                r2 = conn.getresponse()
+                r2.read()
+                self.assertEqual(r2.status, 204)
+            finally:
+                conn.close()
+
+        self.assertTrue(any(cat == "AUTH-DENIED" for cat, _ in captured))
+        self.assertTrue(
+            any(cat == "PHONE" and "page_loaded" in msg and "DuckDuckGo/Android" in msg for cat, msg in captured)
+        )
+
+    def test_summarize_user_agent_browsers(self) -> None:
+        self.assertEqual(
+            camera_bridge.summarize_user_agent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 DuckDuckGo/5"),
+            "DuckDuckGo/Android",
+        )
+        self.assertEqual(
+            camera_bridge.summarize_user_agent("Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0"),
+            "Firefox/Android",
+        )
+        self.assertEqual(
+            camera_bridge.summarize_user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1"),
+            "Safari/iOS",
+        )
+
+    def test_non_blocking_tls_recovers_after_bad_handshake(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path, key_path = ensure_self_signed_cert(Path(tmp), extra_ips=["127.0.0.1"])
+            https_srv = camera_bridge.create_bridge_server(
+                host="127.0.0.1",
+                port=0,
+                cert_path=cert_path,
+                key_path=key_path,
+                verbose_logs=True,
+            )
+            https_port = https_srv.server_address[1]
+            t_https = threading.Thread(target=https_srv.serve_forever, daemon=True)
+            t_https.start()
+            captured: list[tuple[str, str]] = []
+            try:
+                with mock.patch.object(
+                    camera_bridge, "log_event", side_effect=lambda cat, msg: captured.append((cat, msg))
+                ):
+                    # Send plain HTTP bytes to HTTPS port -> triggers SSLError in worker thread
+                    with socket.create_connection(("127.0.0.1", https_port), timeout=2.0) as raw_sock:
+                        raw_sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        try:
+                            raw_sock.recv(64)
+                        except OSError:
+                            pass
+
+                    # Subsequent valid HTTPS connection must succeed immediately without hanging
+                    ctx = ssl._create_unverified_context()
+                    conn = http.client.HTTPSConnection("127.0.0.1", https_port, timeout=3.0, context=ctx)
+                    try:
+                        conn.request("GET", "/health")
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(body["status"], "ok")
+                    finally:
+                        conn.close()
+            finally:
+                https_srv.shutdown()
+                https_srv.server_close()
+                t_https.join(timeout=2.0)
+
+            self.assertTrue(any(cat == "TLS-ERROR" for cat, _ in captured))
 
 
 if __name__ == "__main__":
