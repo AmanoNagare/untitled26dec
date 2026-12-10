@@ -281,19 +281,19 @@ class ResultState(ScreenState):
     def get_buttons(
         self, engine: SlalomGameEngine, stages: list[StageMetadata]
     ) -> list[UIButtonSpec]:
-        """リザルト画面下部の RETRY / MENU ボタンを生成する。"""
+        """リザルト画面の RETRY / MENU ボタン（手を下げすぎず操作しやすい中下段配置）を生成する。"""
         del engine, stages
         return [
             UIButtonSpec(
                 button_id="action:retry",
                 label="RETRY",
-                rect=(0.29, 0.775, 0.19, 0.088),
+                rect=(0.29, 0.645, 0.19, 0.095),
                 accent=COLOR_EMERALD,
             ),
             UIButtonSpec(
                 button_id="action:menu",
                 label="MENU",
-                rect=(0.52, 0.775, 0.19, 0.088),
+                rect=(0.52, 0.645, 0.19, 0.095),
                 accent=COLOR_WHITE,
             ),
         ]

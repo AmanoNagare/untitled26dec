@@ -234,8 +234,8 @@ class UIRenderMixin:
         """リザルト右上に判定比率を示すノンバーバル円グラフを描画する。"""
         counts = self._count_judgements(engine)
         total = max(1, sum(counts.values()))
-        ring_r = max(16, int(h * 0.030))
-        ring_rect = pygame.Rect(panel.right - 36 - ring_r * 2, panel.top + 16, ring_r * 2, ring_r * 2)
+        ring_r = max(16, int(h * 0.028))
+        ring_rect = pygame.Rect(panel.right - 36 - ring_r * 2, panel.top + 14, ring_r * 2, ring_r * 2)
         angle_cur = math.pi * 0.5
         for kind, color in (("clean", COLOR_EMERALD), ("near", COLOR_AMBER), ("miss", COLOR_CRIMSON)):
             frac = counts[kind] / total
@@ -250,9 +250,9 @@ class UIRenderMixin:
         """リザルト上段の左右別タイムライン結果バーを描画し、下端 Y 座標を返す。"""
         bar_left, bar_right = panel.left + 58, panel.right - 36
         bar_area_w = max(1, bar_right - bar_left)
-        bar_h = max(16, int(panel.height * 0.042))
-        left_y = panel.top + int(panel.height * 0.14)
-        right_y = left_y + bar_h + 10
+        bar_h = max(14, int(panel.height * 0.044))
+        left_y = panel.top + int(panel.height * 0.135)
+        right_y = left_y + bar_h + 8
         dur = max(engine.stage.duration_sec, 1e-4)
 
         pygame.draw.circle(surf, (*COLOR_LEFT_CYAN, 240), (panel.left + 34, left_y + bar_h // 2), 6)
@@ -278,7 +278,13 @@ class UIRenderMixin:
         self, surf: pygame.Surface, panel: pygame.Rect, top_y: int, engine: SlalomGameEngine
     ) -> None:
         """リザルト中央のコース全体軌跡・判定マップを描画する。"""
-        map_rect = pygame.Rect(panel.left + 36, top_y + 24, panel.width - 72, max(80, int(panel.height * 0.44)))
+        map_gap = max(14, int(panel.height * 0.035))
+        map_rect = pygame.Rect(
+            panel.left + 36,
+            top_y + map_gap,
+            panel.width - 72,
+            max(72, int(panel.height * 0.45)),
+        )
         pygame.draw.rect(surf, (24, 29, 42, 220), map_rect, border_radius=10)
         pygame.draw.rect(surf, (60, 70, 90, 170), map_rect, width=1, border_radius=10)
         dur = max(engine.stage.duration_sec, 1e-4)
@@ -332,13 +338,13 @@ class UIRenderMixin:
             w: 画面幅（ピクセル）。
             h: 画面高さ（ピクセル）。
         """
-        panel = pygame.Rect(int(w * 0.11), int(h * 0.09), int(w * 0.78), int(h * 0.82))
+        panel = pygame.Rect(int(w * 0.11), int(h * 0.07), int(w * 0.78), int(h * 0.72))
         pygame.draw.rect(surf, (*COLOR_PANEL_BG, 226), panel, border_radius=16)
         pygame.draw.rect(surf, (*COLOR_PANEL_BORDER, 185), panel, width=1, border_radius=16)
 
-        self._draw_difficulty_dots(surf, engine, panel.left + 32, panel.top + 34)
+        self._draw_difficulty_dots(surf, engine, panel.left + 32, panel.top + 30)
         hdr_s = self._font(max(15, int(h * 0.025)), bold=True).render(engine.stage.title, True, COLOR_TEXT_SECONDARY)
-        surf.blit(hdr_s, hdr_s.get_rect(midleft=(panel.left + 92, panel.top + 34)))
+        surf.blit(hdr_s, hdr_s.get_rect(midleft=(panel.left + 92, panel.top + 30)))
 
         self._draw_result_ring(surf, panel, engine, h)
         timeline_bottom = self._draw_result_timeline(surf, panel, engine)
