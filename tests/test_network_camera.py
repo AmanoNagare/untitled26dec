@@ -383,6 +383,10 @@ class TestTunnelTokenAuthAndHelpers(unittest.TestCase):
             "https://happy-slalom-demo.trycloudflare.com",
         )
         self.assertIsNone(camera_bridge.extract_trycloudflare_url("INF Starting tunnel..."))
+        self.assertEqual(
+            camera_bridge._append_token_query("https://demo.trycloudflare.com", "abc123"),
+            "https://demo.trycloudflare.com/?token=abc123",
+        )
 
         with mock.patch.object(
             sys,

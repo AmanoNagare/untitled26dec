@@ -835,6 +835,7 @@ class CloudflareQuickTunnel:
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
         self._url_ready = threading.Event()
+        self._conn_registered = threading.Event()
         self._public_url: str | None = None
         self._recent_lines: list[str] = []
 
@@ -842,8 +843,20 @@ class CloudflareQuickTunnel:
     def public_url(self) -> str | None:
         return self._public_url
 
+    @staticmethod
+    def _wait_for_dns(hostname: str, timeout: float = 10.0) -> bool:
+        """新規発行された trycloudflare.com の DNS 伝播完了を待機する（スマホ側の NXDOMAIN キャッシュ防止）。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+                return True
+            except OSError:
+                time.sleep(0.5)
+        return False
+
     def start(self, local_url: str, timeout: float = 25.0, max_attempts: int = 3) -> str:
-        """Quick Tunnel を起動し、一時的な 429 制限時は自動リトライして公開 HTTPS URL を返す。"""
+        """Quick Tunnel を起動し、エッジ登録と DNS 解決を確認したうえで公開 HTTPS URL を返す。"""
         cmd = [
             str(self._binary_path),
             "tunnel",
@@ -854,6 +867,7 @@ class CloudflareQuickTunnel:
         last_tail = ""
         for attempt in range(1, max(1, max_attempts) + 1):
             self._url_ready.clear()
+            self._conn_registered.clear()
             self._public_url = None
             self._recent_lines.clear()
             self._proc = subprocess.Popen(
@@ -872,6 +886,20 @@ class CloudflareQuickTunnel:
             while time.monotonic() < deadline:
                 if self._url_ready.wait(timeout=0.2):
                     assert self._public_url is not None
+                    if self._verbose_logs:
+                        log_event("TUNNEL", "Waiting for edge registration & DNS propagation before showing QR...")
+                    self._conn_registered.wait(timeout=10.0)
+                    host = urllib.parse.urlsplit(self._public_url).hostname or ""
+                    if host:
+                        resolved = self._wait_for_dns(host, timeout=10.0)
+                        if self._verbose_logs:
+                            if resolved:
+                                log_event("TUNNEL", f"DNS ready for {host} (safe to scan QR now)")
+                            else:
+                                log_event(
+                                    "TUNNEL",
+                                    f"DNS not yet resolved locally for {host}; wait ~5s before reloading on phone.",
+                                )
                     return self._public_url
                 if self._proc.poll() is not None:
                     break
@@ -915,8 +943,10 @@ class CloudflareQuickTunnel:
                     if url:
                         self._public_url = url
                         self._url_ready.set()
+                lower = stripped.lower()
+                if "registered tunnel connection" in lower:
+                    self._conn_registered.set()
                 if self._verbose_logs:
-                    lower = stripped.lower()
                     if any(
                         kw in lower
                         for kw in (
@@ -995,11 +1025,14 @@ def create_bridge_server(
 
 
 def _append_token_query(url: str, token: str | None) -> str:
-    """トークンが設定されている場合に URL 末尾へ ?token=... を付与する。"""
+    """トークンが設定されている場合に正規のパス区切り付きで ?token=... を付与する。"""
     if not token:
         return url
-    sep = "&" if "?" in url else "?"
-    return f"{url}{sep}token={urllib.parse.quote(token, safe='')}"
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or "/"
+    q_prefix = f"{parts.query}&" if parts.query else ""
+    new_query = f"{q_prefix}token={urllib.parse.quote(token, safe='')}"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, new_query, parts.fragment))
 
 
 def parse_args() -> argparse.Namespace:
