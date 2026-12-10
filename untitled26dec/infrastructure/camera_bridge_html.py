@@ -1,4 +1,4 @@
-"""スマホブラウザ（Chrome / Firefox / DuckDuckGo / Safari）向け高速カメラ送信＆診断ログ HTML 定義。"""
+"""スマホブラウザ（Chrome / Firefox / DuckDuckGo / Safari）向け WebSocket 高速送信＆診断ログ HTML 定義。"""
 
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
 </head>
 <body data-https-port="__HTTPS_PORT__" data-require-token="__REQUIRE_TOKEN__">
   <h1>Untitled26Dec CAMERA</h1>
-  <div class="sub">Pipelined low-latency JPEG streamer (Chrome / Firefox / DuckDuckGo / Safari)</div>
+  <div class="sub">WebSocket low-latency JPEG streamer (Chrome / Firefox / DuckDuckGo / Safari)</div>
 
   <noscript>
     <div class="card" style="border-color:#ff4655; color:#ffd4d8; font-size:13px;">
@@ -151,7 +151,8 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
   <script>
     const video = document.getElementById("preview");
     const canvas = document.getElementById("capture");
-    const ctx = canvas.getContext("2d");
+    // willReadFrequently avoids slow GPU->CPU glReadPixels stalls on Android WebView / Chrome / DuckDuckGo
+    const ctx = canvas.getContext("2d", { willReadFrequently: true, alpha: false }) || canvas.getContext("2d");
     const statusEl = document.getElementById("status");
     const warnEl = document.getElementById("warn");
     const debugLogEl = document.getElementById("debugLog");
@@ -168,6 +169,8 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     };
 
     let stream = null;
+    let ws = null;
+    let wsReconnectTimer = null;
     let running = false;
     let starting = false;
     let facingMode = "user";
@@ -177,12 +180,17 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     let fpsFrames = 0;
     let lastFpsTime = performance.now();
     let lastStatusRenderAt = 0;
+    let lastPerfReportAt = 0;
+    let perfDrawSum = 0;
+    let perfEncSum = 0;
+    let perfCount = 0;
     let lastFrameW = 0;
     let lastFrameH = 0;
     let lastFrameKb = 0;
     let currentFps = 0;
     let wakeLockSentinel = null;
     let usedDataUrlFallback = false;
+    let slowToBlobStreak = 0;
     let lastUploadErrLogAt = 0;
     const logHistory = [];
 
@@ -272,6 +280,59 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       }
     }
 
+    function closeWebSocket() {
+      if (wsReconnectTimer !== null) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
+      if (ws) {
+        try {
+          ws.onopen = ws.onclose = ws.onerror = null;
+          ws.close();
+        } catch (_) {
+          // ignore
+        }
+        ws = null;
+      }
+    }
+
+    function openWebSocket() {
+      closeWebSocket();
+      if (typeof WebSocket === "undefined") {
+        appendLog("warn", "WebSocket unavailable; using HTTP fallback");
+        return;
+      }
+      const wsProto = window.location.protocol === "https:" ? "wss://" : "ws://";
+      const tokenQuery = authToken ? "?token=" + encodeURIComponent(authToken) : "";
+      const wsUrl = wsProto + window.location.host + "/ws" + tokenQuery;
+      try {
+        const sock = new WebSocket(wsUrl);
+        sock.binaryType = "arraybuffer";
+        ws = sock;
+        sock.onopen = () => {
+          reportEvent("ok", "ws_connected", wsProto + window.location.host + "/ws");
+        };
+        sock.onerror = () => {
+          appendLog("warn", "WebSocket error; falling back to HTTP while retrying");
+        };
+        sock.onclose = ev => {
+          if (ws === sock) {
+            ws = null;
+          }
+          if (running) {
+            appendLog("warn", "WebSocket closed (code=" + ev.code + "); HTTP fallback active");
+            wsReconnectTimer = setTimeout(() => {
+              wsReconnectTimer = null;
+              if (running) openWebSocket();
+            }, 4000);
+          }
+        };
+      } catch (err) {
+        appendLog("warn", "WebSocket init failed: " + (err && err.message ? err.message : String(err)));
+        ws = null;
+      }
+    }
+
     async function pingServer() {
       const headers = {};
       if (authToken) {
@@ -335,7 +396,6 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       const p = activePreset();
       const idealW = Math.max(320, p.width);
       const idealH = Math.round(idealW * 9 / 16);
-      // Progressive fallback: avoid strict max frameRate constraints that can fail on Firefox/mobile sensors.
       const candidates = [
         {
           label: "ideal-" + idealW + "x" + idealH + "-30fps-" + preferredFacing,
@@ -445,8 +505,13 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
         running = true;
         sentFrames = 0;
         fpsFrames = 0;
+        perfDrawSum = 0;
+        perfEncSum = 0;
+        perfCount = 0;
         lastFpsTime = performance.now();
+        lastPerfReportAt = lastFpsTime;
         lastStatusRenderAt = 0;
+        openWebSocket();
         await requestWakeLock();
         if (notifyControl) {
           sendBridgeControl("start");
@@ -466,6 +531,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     function stopCamera(notifyControl = true) {
       const wasRunning = running;
       running = false;
+      closeWebSocket();
       if (stream) {
         stream.getTracks().forEach(t => t.stop());
         stream = null;
@@ -481,7 +547,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       }
     }
 
-    function encodeDataUrlFallback(quality) {
+    function encodeDataUrlBytes(quality) {
       try {
         const dataUrl = canvas.toDataURL("image/jpeg", quality);
         const parts = dataUrl.split(",");
@@ -489,55 +555,104 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
         const bin = atob(parts[1]);
         const arr = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-        return new Blob([arr], { type: "image/jpeg" });
+        return arr;
       } catch (_) {
         return null;
       }
     }
 
-    function encodeCanvasJpeg(quality) {
+    function encodeCanvasFrame(quality) {
+      // Once toBlob times out or proves slow on this browser/WebView, permanently bypass it
+      if (usedDataUrlFallback || typeof canvas.toBlob !== "function") {
+        return Promise.resolve(encodeDataUrlBytes(quality));
+      }
       return new Promise(resolve => {
-        if (typeof canvas.toBlob !== "function") {
-          resolve(encodeDataUrlFallback(quality));
-          return;
-        }
+        const t0 = performance.now();
         let settled = false;
         const timer = setTimeout(() => {
           if (!settled) {
             settled = true;
-            if (!usedDataUrlFallback) {
-              usedDataUrlFallback = true;
-              reportEvent("warn", "toBlob_timeout", "Falling back to canvas.toDataURL");
-            }
-            resolve(encodeDataUrlFallback(quality));
+            usedDataUrlFallback = true;
+            reportEvent("warn", "toBlob_timeout", "Switched permanently to canvas.toDataURL");
+            resolve(encodeDataUrlBytes(quality));
           }
-        }, 1500);
+        }, 600);
         try {
           canvas.toBlob(blob => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            if (blob) {
-              resolve(blob);
-            } else {
-              if (!usedDataUrlFallback) {
-                usedDataUrlFallback = true;
-                reportEvent("warn", "toBlob_null", "Falling back to canvas.toDataURL");
-              }
-              resolve(encodeDataUrlFallback(quality));
+            const dur = performance.now() - t0;
+            if (!blob) {
+              usedDataUrlFallback = true;
+              reportEvent("warn", "toBlob_null", "Switched permanently to canvas.toDataURL");
+              resolve(encodeDataUrlBytes(quality));
+              return;
             }
+            if (dur > 120) {
+              slowToBlobStreak++;
+              if (slowToBlobStreak >= 2) {
+                usedDataUrlFallback = true;
+                reportEvent("warn", "toBlob_slow", "toBlob took " + Math.round(dur) + "ms; switching to toDataURL");
+              }
+            } else {
+              slowToBlobStreak = 0;
+            }
+            resolve(blob);
           }, "image/jpeg", quality);
-        } catch (err) {
+        } catch (_) {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            resolve(encodeDataUrlFallback(quality));
+            usedDataUrlFallback = true;
+            resolve(encodeDataUrlBytes(quality));
           }
         }
       });
     }
 
-    function dispatchFrameUpload(blob, w, h) {
+    function recordFrameSent(w, h, byteLen, modeLabel) {
+      sentFrames++;
+      fpsFrames++;
+      lastFrameW = w;
+      lastFrameH = h;
+      lastFrameKb = byteLen / 1024;
+      if (sentFrames === 1) {
+        reportEvent("ok", "first_frame_sent", modeLabel + " " + w + "x" + h + " (" + lastFrameKb.toFixed(1) + " KB)");
+      }
+      const now = performance.now();
+      if (now - lastFpsTime >= 1000) {
+        currentFps = Math.round((fpsFrames * 1000) / (now - lastFpsTime));
+        fpsFrames = 0;
+        lastFpsTime = now;
+      }
+      if (running && now - lastStatusRenderAt >= 250) {
+        lastStatusRenderAt = now;
+        const encAvg = perfCount > 0 ? Math.round(perfEncSum / perfCount) : 0;
+        statusEl.textContent =
+          "LIVE [" + modeLabel + "] " + lastFrameW + "x" + lastFrameH + " | " +
+          currentFps + " FPS | " + lastFrameKb.toFixed(1) + " KB | enc=" + encAvg + "ms";
+      }
+      if (running && now - lastPerfReportAt >= 5000 && perfCount > 0) {
+        const drawAvg = (perfDrawSum / perfCount).toFixed(1);
+        const encAvg = (perfEncSum / perfCount).toFixed(1);
+        const wsBufKb = ws ? (ws.bufferedAmount / 1024).toFixed(1) : "n/a";
+        const encKind = usedDataUrlFallback ? "toDataURL" : "toBlob";
+        reportEvent(
+          "info",
+          "perf",
+          "mode=" + modeLabel + " fps=" + currentFps + " draw=" + drawAvg + "ms enc=" + encAvg +
+            "ms(" + encKind + ") kb=" + lastFrameKb.toFixed(1) + " ws_buf=" + wsBufKb + "KB"
+        );
+        perfDrawSum = 0;
+        perfEncSum = 0;
+        perfCount = 0;
+        lastPerfReportAt = now;
+      }
+    }
+
+    function dispatchFrameHttp(payload, w, h) {
+      const blob = payload instanceof Blob ? payload : new Blob([payload], { type: "image/jpeg" });
       clientSeq++;
       const seqId = clientSeq;
       const headers = {
@@ -567,27 +682,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
         if (!resp.ok && resp.status !== 204) {
           throw new Error("HTTP " + resp.status);
         }
-        sentFrames++;
-        fpsFrames++;
-        lastFrameW = w;
-        lastFrameH = h;
-        lastFrameKb = blob.size / 1024;
-        if (sentFrames === 1) {
-          reportEvent("ok", "first_frame_sent", w + "x" + h + " (" + lastFrameKb.toFixed(1) + " KB)");
-        }
-        const now = performance.now();
-        if (now - lastFpsTime >= 1000) {
-          currentFps = Math.round((fpsFrames * 1000) / (now - lastFpsTime));
-          fpsFrames = 0;
-          lastFpsTime = now;
-        }
-        // Throttle DOM updates to ~4Hz to avoid mobile WebView layout stalls
-        if (running && now - lastStatusRenderAt >= 250) {
-          lastStatusRenderAt = now;
-          statusEl.textContent =
-            "LIVE " + lastFrameW + "x" + lastFrameH + " | " + currentFps + " FPS | " +
-            lastFrameKb.toFixed(1) + " KB | q=" + inFlight;
-        }
+        recordFrameSent(w, h, blob.size, "HTTP");
       }).catch(e => {
         const now = performance.now();
         if (running && now - lastUploadErrLogAt >= 4000) {
@@ -607,10 +702,18 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     async function streamLoop() {
       while (running) {
         const preset = activePreset();
-        if (inFlight >= preset.maxInFlight) {
+        const wsReady = ws !== null && ws.readyState === WebSocket.OPEN;
+        if (wsReady) {
+          // Backpressure: wait briefly if WebSocket send buffer exceeds 64 KB
+          if (ws.bufferedAmount > 65536) {
+            await new Promise(r => setTimeout(r, 12));
+            continue;
+          }
+        } else if (inFlight >= preset.maxInFlight) {
           await new Promise(r => setTimeout(r, 12));
           continue;
         }
+
         const frameStart = performance.now();
         if (video.readyState >= 2 && video.videoWidth > 0) {
           const scale = Math.min(1.0, preset.width / video.videoWidth);
@@ -620,19 +723,38 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
             canvas.width = w;
             canvas.height = h;
           }
+          const tDraw0 = performance.now();
           ctx.drawImage(video, 0, 0, w, h);
+          const tDraw1 = performance.now();
+          const payload = await encodeCanvasFrame(preset.quality);
+          const tEnc1 = performance.now();
 
-          const blob = await encodeCanvasJpeg(preset.quality);
-          if (!blob) {
+          perfDrawSum += (tDraw1 - tDraw0);
+          perfEncSum += (tEnc1 - tDraw1);
+          perfCount++;
+
+          if (!payload) {
             reportEvent("warn", "encode_failed", "Canvas JPEG encoding returned null; retrying...");
             await new Promise(r => setTimeout(r, 200));
             continue;
           }
+
           if (running) {
-            dispatchFrameUpload(blob, w, h);
+            if (ws !== null && ws.readyState === WebSocket.OPEN) {
+              try {
+                const byteLen = payload instanceof Blob ? payload.size : payload.byteLength;
+                ws.send(payload);
+                recordFrameSent(w, h, byteLen, "WS");
+              } catch (err) {
+                appendLog("warn", "ws.send failed; falling back to HTTP");
+                dispatchFrameHttp(payload, w, h);
+              }
+            } else {
+              dispatchFrameHttp(payload, w, h);
+            }
           }
           const spent = performance.now() - frameStart;
-          const waitMs = Math.max(8, Math.round(preset.minIntervalMs - spent));
+          const waitMs = Math.max(6, Math.round(preset.minIntervalMs - spent));
           await new Promise(r => setTimeout(r, waitMs));
         } else {
           await new Promise(r => setTimeout(r, 50));
