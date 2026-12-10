@@ -2,6 +2,8 @@ param(
     [string]$BindHost = "0.0.0.0",
     [int]$Port = 8765,
     [int]$HttpsPort = 8766,
+    [ValidateSet("auto", "cloudflare", "localhost.run")]
+    [string]$Provider = "auto",
     [switch]$NoHttps,
     [switch]$NoQr,
     [switch]$NoAutoPlay,
@@ -22,6 +24,7 @@ if (-not (Test-Path -LiteralPath $Launcher)) {
     -HttpsPort $HttpsPort `
     -NoHttps:$NoHttps `
     -Tunnel `
+    -Provider $Provider `
     -NoQr:$NoQr `
     -NoAutoPlay:$NoAutoPlay `
     -SkipInstall:$SkipInstall

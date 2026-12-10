@@ -6,6 +6,8 @@ param(
     [string]$Key = "",
     [switch]$NoHttps,
     [switch]$Tunnel,
+    [ValidateSet("auto", "cloudflare", "localhost.run")]
+    [string]$Provider = "auto",
     [switch]$NoQr,
     [switch]$NoAutoPlay,
     [switch]$SkipInstall
@@ -99,7 +101,7 @@ if (-not (Test-Path -LiteralPath $BridgeScript)) {
 }
 
 $cloudflaredPath = ""
-if ($Tunnel) {
+if ($Tunnel -and $Provider -ne "localhost.run") {
     Write-Host ""
     Write-Host "[Tunnel] Checking cloudflared binary for trusted HTTPS (Firefox / DuckDuckGo / Safari)..." -ForegroundColor Yellow
     $cloudflaredPath = Ensure-CloudflaredBinary
@@ -140,7 +142,10 @@ if ($NoHttps) {
     $bridgeArgs += "--no-https"
 }
 if ($Tunnel) {
-    $bridgeArgs += @("--tunnel", "--cloudflared", $cloudflaredPath)
+    $bridgeArgs += @("--tunnel", "--tunnel-provider", $Provider)
+    if (-not [string]::IsNullOrWhiteSpace($cloudflaredPath)) {
+        $bridgeArgs += @("--cloudflared", $cloudflaredPath)
+    }
 }
 if ($NoQr) {
     $bridgeArgs += "--no-qr"

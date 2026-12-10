@@ -387,14 +387,20 @@ class TestTunnelTokenAuthAndHelpers(unittest.TestCase):
             camera_bridge._append_token_query("https://demo.trycloudflare.com", "abc123"),
             "https://demo.trycloudflare.com/?token=abc123",
         )
+        self.assertEqual(
+            camera_bridge.extract_localhost_run_url("abcd1234.lhr.life tunneled with tls termination, https://abcd1234.lhr.life"),
+            "https://abcd1234.lhr.life",
+        )
+        self.assertIsNone(camera_bridge.extract_localhost_run_url("https://admin.localhost.run/docs"))
 
         with mock.patch.object(
             sys,
             "argv",
-            ["camera_bridge.py", "--tunnel", "--https-port", "9443", "--no-qr"],
+            ["camera_bridge.py", "--tunnel", "--tunnel-provider", "localhost.run", "--https-port", "9443", "--no-qr"],
         ):
             args = camera_bridge.parse_args()
             self.assertTrue(args.tunnel)
+            self.assertEqual(args.tunnel_provider, "localhost.run")
             self.assertEqual(args.https_port, 9443)
             self.assertTrue(args.no_qr)
 

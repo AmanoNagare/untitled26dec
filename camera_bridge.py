@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,7 @@ from untitled26dec.infrastructure.terminal_qr import render_terminal_qr
 from untitled26dec.infrastructure.tls_certs import ensure_self_signed_cert
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_LOCALHOSTRUN_RE = re.compile(r"https://[a-z0-9-]+\.(?:lhr\.life|lhr\.rocks)", re.IGNORECASE)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _PUBLIC_ICON_PATHS = ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png")
 _PROXY_HEADERS = (
@@ -805,6 +807,12 @@ def extract_trycloudflare_url(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+def extract_localhost_run_url(text: str) -> str | None:
+    """localhost.run の出力行から *.lhr.life / *.lhr.rocks の公開 HTTPS URL を抽出する。"""
+    match = _LOCALHOSTRUN_RE.search(text)
+    return match.group(0) if match else None
+
+
 def find_cloudflared_binary(
     explicit_path: Path | None = None,
     base_dir: Path | None = None,
@@ -844,19 +852,24 @@ class CloudflareQuickTunnel:
         return self._public_url
 
     @staticmethod
-    def _wait_for_dns(hostname: str, timeout: float = 10.0) -> bool:
-        """新規発行された trycloudflare.com の DNS 伝播完了を待機する（スマホ側の NXDOMAIN キャッシュ防止）。"""
+    def _wait_for_dns_via_doh(hostname: str, timeout: float = 15.0) -> bool:
+        """Cloudflare 1.1.1.1 DoH 経由で DNS 公開完了を確認する（ローカル/学内 DNS に NXDOMAIN をキャッシュさせない）。"""
+        url = f"https://1.1.1.1/dns-query?name={urllib.parse.quote(hostname, safe='')}&type=A"
+        req = urllib.request.Request(url, headers={"Accept": "application/dns-json"})
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
-                return True
-            except OSError:
-                time.sleep(0.5)
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if data.get("Status") == 0 and data.get("Answer"):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.75)
         return False
 
-    def start(self, local_url: str, timeout: float = 25.0, max_attempts: int = 3) -> str:
-        """Quick Tunnel を起動し、エッジ登録と DNS 解決を確認したうえで公開 HTTPS URL を返す。"""
+    def start(self, local_url: str, timeout: float = 25.0, max_attempts: int = 2) -> str:
+        """Quick Tunnel を起動し、エッジ登録と 1.1.1.1 DoH での DNS 公開を確認したうえで公開 HTTPS URL を返す。"""
         cmd = [
             str(self._binary_path),
             "tunnel",
@@ -887,19 +900,21 @@ class CloudflareQuickTunnel:
                 if self._url_ready.wait(timeout=0.2):
                     assert self._public_url is not None
                     if self._verbose_logs:
-                        log_event("TUNNEL", "Waiting for edge registration & DNS propagation before showing QR...")
+                        log_event("TUNNEL", "Waiting for edge registration & Cloudflare DNS propagation (via 1.1.1.1 DoH)...")
                     self._conn_registered.wait(timeout=10.0)
                     host = urllib.parse.urlsplit(self._public_url).hostname or ""
                     if host:
-                        resolved = self._wait_for_dns(host, timeout=10.0)
-                        if self._verbose_logs:
-                            if resolved:
-                                log_event("TUNNEL", f"DNS ready for {host} (safe to scan QR now)")
-                            else:
-                                log_event(
-                                    "TUNNEL",
-                                    f"DNS not yet resolved locally for {host}; wait ~5s before reloading on phone.",
-                                )
+                        resolved = self._wait_for_dns_via_doh(host, timeout=15.0)
+                        if resolved:
+                            # Give recursive carrier/campus resolvers a short buffer before the phone queries
+                            time.sleep(2.0)
+                            if self._verbose_logs:
+                                log_event("TUNNEL", f"DNS published globally for {host} (safe to scan QR now)")
+                        elif self._verbose_logs:
+                            log_event(
+                                "TUNNEL",
+                                f"Could not verify DNS via 1.1.1.1 for {host}; wait ~5s before opening on phone.",
+                            )
                     return self._public_url
                 if self._proc.poll() is not None:
                     break
@@ -908,7 +923,7 @@ class CloudflareQuickTunnel:
             last_tail = "\n".join(self._recent_lines[-8:])
             is_rate_limited = "429" in last_tail or "tunnelstore" in last_tail.lower()
             if attempt < max_attempts and is_rate_limited:
-                wait_sec = attempt * 2.5
+                wait_sec = 3.0 * attempt
                 if self._verbose_logs:
                     log_event(
                         "TUNNEL",
@@ -963,6 +978,110 @@ class CloudflareQuickTunnel:
 
     def stop(self) -> None:
         """起動中の cloudflared プロセスを安全に終了する。"""
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
+class LocalhostRunTunnel:
+    """OS 標準の ssh コマンドで localhost.run (ワイルドカード DNS *.lhr.life) の無料 HTTPS トンネルを張るラッパー。"""
+
+    def __init__(self, ssh_binary: Path, verbose_logs: bool = True) -> None:
+        self._ssh_binary = ssh_binary
+        self._verbose_logs = verbose_logs
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._url_ready = threading.Event()
+        self._public_url: str | None = None
+        self._recent_lines: list[str] = []
+
+    @property
+    def public_url(self) -> str | None:
+        return self._public_url
+
+    def start(self, local_port: int, timeout: float = 15.0) -> str:
+        """SSH リバーストンネルを起動し、発行された https://*.lhr.life URL を返す。"""
+        null_file = "NUL" if sys.platform == "win32" else "/dev/null"
+        cmd = [
+            str(self._ssh_binary),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            f"UserKnownHostsFile={null_file}",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-T",
+            "-R",
+            f"80:127.0.0.1:{local_port}",
+            "nokey@localhost.run",
+        ]
+        self._url_ready.clear()
+        self._public_url = None
+        self._recent_lines.clear()
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        self._reader_thread = threading.Thread(target=self._consume_output, daemon=True)
+        self._reader_thread.start()
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._url_ready.wait(timeout=0.2):
+                assert self._public_url is not None
+                if self._verbose_logs:
+                    log_event("TUNNEL", f"localhost.run ready (wildcard DNS, instant resolution): {self._public_url}")
+                return self._public_url
+            if self._proc.poll() is not None:
+                break
+
+        self.stop()
+        tail = "\n".join(self._recent_lines[-8:])
+        raise RuntimeError(
+            "Failed to start localhost.run SSH tunnel.\n"
+            + (f"ssh output:\n{tail}" if tail else "Outbound TCP port 22 may be blocked on this network.")
+        )
+
+    def _consume_output(self) -> None:
+        assert self._proc is not None
+        stream = self._proc.stdout
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                self._recent_lines.append(stripped)
+                if len(self._recent_lines) > 40:
+                    self._recent_lines.pop(0)
+                if not self._url_ready.is_set():
+                    url = extract_localhost_run_url(stripped)
+                    if url:
+                        self._public_url = url
+                        self._url_ready.set()
+        except OSError:
+            return
+
+    def stop(self) -> None:
         proc = self._proc
         if proc is None:
             return
@@ -1067,7 +1186,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--tunnel",
         action="store_true",
-        help="Start Cloudflare Quick Tunnel for trusted HTTPS (works on Firefox / DuckDuckGo / Safari).",
+        help="Start trusted HTTPS tunnel (works on Firefox / DuckDuckGo / Safari).",
+    )
+    parser.add_argument(
+        "--tunnel-provider",
+        choices=("auto", "cloudflare", "localhost.run"),
+        default="auto",
+        help="Tunnel provider: auto (Cloudflare with localhost.run fallback), cloudflare, or localhost.run.",
     )
     parser.add_argument(
         "--cloudflared",
@@ -1198,7 +1323,7 @@ def main() -> int:
     shared_stats = StreamStatsTracker(enabled=verbose_logs)
     https_server: CameraBridgeHTTPServer | None = None
     https_thread: threading.Thread | None = None
-    tunnel: CloudflareQuickTunnel | None = None
+    tunnel: CloudflareQuickTunnel | LocalhostRunTunnel | None = None
 
     primary_scheme = "https" if args.cert else "http"
     primary_server = create_bridge_server(
@@ -1240,30 +1365,54 @@ def main() -> int:
         if args.cert is not None:
             print("[Warning] --tunnel requires HTTP on the primary port; omit --cert when using --tunnel.")
         else:
-            binary = find_cloudflared_binary(args.cloudflared)
-            if binary is None:
-                print(
-                    "[Error] cloudflared was not found.\n"
-                    "  Run no_camera_tunnel.bat (or no_camera_install.ps1 -Tunnel) to auto-download it,\n"
-                    "  or install cloudflared and pass --cloudflared <path>."
-                )
+            provider = args.tunnel_provider
+            raw_tunnel_url: str | None = None
+            last_tunnel_err: Exception | None = None
+
+            if provider in ("auto", "cloudflare"):
+                binary = find_cloudflared_binary(args.cloudflared)
+                if binary is not None:
+                    print("Starting Cloudflare Quick Tunnel (trusted HTTPS for Firefox / DuckDuckGo / Safari)...")
+                    cf_tunnel = CloudflareQuickTunnel(binary, verbose_logs=verbose_logs)
+                    try:
+                        raw_tunnel_url = cf_tunnel.start(f"http://127.0.0.1:{actual_port}")
+                        tunnel = cf_tunnel
+                    except Exception as exc:
+                        last_tunnel_err = exc
+                        if provider == "auto":
+                            log_event("TUNNEL", "Cloudflare Quick Tunnel unavailable (429/timeout); trying localhost.run fallback...")
+                elif provider == "cloudflare":
+                    print(
+                        "[Error] cloudflared was not found.\n"
+                        "  Run no_camera_tunnel.bat / .ps1 to auto-download it, or pass --cloudflared <path>."
+                    )
+                    primary_server.server_close()
+                    if https_server is not None:
+                        https_server.shutdown()
+                        https_server.server_close()
+                    return 1
+
+            if raw_tunnel_url is None and provider in ("auto", "localhost.run"):
+                ssh_bin = shutil.which("ssh")
+                if ssh_bin is not None:
+                    print("Starting localhost.run SSH Tunnel (instant wildcard HTTPS *.lhr.life)...")
+                    lhr_tunnel = LocalhostRunTunnel(Path(ssh_bin), verbose_logs=verbose_logs)
+                    try:
+                        raw_tunnel_url = lhr_tunnel.start(actual_port)
+                        tunnel = lhr_tunnel
+                    except Exception as exc:
+                        last_tunnel_err = exc
+                elif provider == "localhost.run":
+                    last_tunnel_err = RuntimeError("OpenSSH 'ssh' executable was not found in PATH.")
+
+            if raw_tunnel_url is None:
+                print(f"[Error] {last_tunnel_err or 'Failed to start HTTPS tunnel.'}")
                 primary_server.server_close()
                 if https_server is not None:
                     https_server.shutdown()
                     https_server.server_close()
                 return 1
-            print("Starting Cloudflare Quick Tunnel (trusted HTTPS for Firefox / DuckDuckGo / Safari)...")
-            tunnel = CloudflareQuickTunnel(binary, verbose_logs=verbose_logs)
-            try:
-                raw_tunnel_url = tunnel.start(f"http://127.0.0.1:{actual_port}")
-                tunnel_url = _append_token_query(raw_tunnel_url, access_token)
-            except Exception as exc:
-                print(f"[Error] {exc}")
-                primary_server.server_close()
-                if https_server is not None:
-                    https_server.shutdown()
-                    https_server.server_close()
-                return 1
+            tunnel_url = _append_token_query(raw_tunnel_url, access_token)
 
     print("============================================================")
     print("  Untitled26Dec Camera Bridge Server")
