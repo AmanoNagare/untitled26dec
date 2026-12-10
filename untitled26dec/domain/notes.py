@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 
@@ -28,6 +27,22 @@ def compute_radii_for_width(width: float, vertical_ratio: float = 1.25) -> tuple
     rx = max(width * 0.5, 1e-4)
     ry = max(width * 0.5 * vertical_ratio, 1e-4)
     return rx, ry
+
+
+def compute_rect_norm_dist(
+    x: float, y: float, cx: float, cy: float, rx: float, ry: float
+) -> float:
+    """矩形ゲート／トンネル枠と1:1一致するチェビシェフ（L∞）正規化距離を返す。
+
+    Args:
+        x: 指先の正規化 X 座標。
+        y: 指先の正規化 Y 座標。
+        cx: 枠中心の正規化 X 座標。
+        cy: 枠中心の正規化 Y 座標。
+        rx: 枠の正規化半幅。
+        ry: 枠の正規化半高。
+    """
+    return max(abs(x - cx) / rx, abs(y - cy) / ry)
 
 
 class NoteJudgeStrategy(ABC):
@@ -152,7 +167,7 @@ class GateJudgeStrategy(NoteJudgeStrategy):
         """
         if abs(dt) <= self._judge_window_sec and finger.detected and finger.active:
             rx, ry = compute_radii_for_width(spec.width, self._vertical_ratio)
-            norm_dist = math.hypot((finger.x - spec.x) / rx, (finger.y - spec.y) / ry)
+            norm_dist = compute_rect_norm_dist(finger.x, finger.y, spec.x, spec.y, rx, ry)
             if norm_dist < side_rt.best_norm_dist:
                 side_rt.best_norm_dist = norm_dist
 
@@ -309,7 +324,7 @@ class TunnelJudgeStrategy(NoteJudgeStrategy):
             self._record_outside(tun_rt, step_dt, in_grace, weight=1.4)
             return
 
-        norm_dist = math.hypot((finger.x - cx) / rx, (finger.y - cy) / ry)
+        norm_dist = compute_rect_norm_dist(finger.x, finger.y, cx, cy, rx, ry)
         if norm_dist <= self._clean_threshold:
             tun_rt.entered = True
             tun_rt.outside_streak = 0.0

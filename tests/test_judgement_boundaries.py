@@ -120,11 +120,12 @@ class TestJudgementBoundaries(unittest.TestCase):
             self.assertEqual(judge, expected, f"ratio_y={r} expected {expected}, got {judge}")
 
     def test_diagonal_four_quadrants_thresholds(self) -> None:
-        inv_s2 = 1.0 / math.sqrt(2.0)
+        # Rectangular (L-infinity) hitbox matches the visual rectangular gate frame 1:1
         for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
-            self.assertEqual(self._eval_gate_at_offset(sx * 0.59 * inv_s2, sy * 0.59 * inv_s2)[0], "clean")
-            self.assertEqual(self._eval_gate_at_offset(sx * 0.61 * inv_s2, sy * 0.61 * inv_s2)[0], "near")
-            self.assertEqual(self._eval_gate_at_offset(sx * 1.01 * inv_s2, sy * 1.01 * inv_s2)[0], "miss")
+            self.assertEqual(self._eval_gate_at_offset(sx * 0.59, sy * 0.59)[0], "clean")
+            self.assertEqual(self._eval_gate_at_offset(sx * 0.61, sy * 0.61)[0], "near")
+            self.assertEqual(self._eval_gate_at_offset(sx * 0.99, sy * 0.99)[0], "near")
+            self.assertEqual(self._eval_gate_at_offset(sx * 1.01, sy * 1.01)[0], "miss")
 
     def test_right_hand_boundary_matches_left_hand_symmetry(self) -> None:
         self.assertEqual(self._eval_gate_at_offset(0.59, 0.0, side="right")[0], "clean")
