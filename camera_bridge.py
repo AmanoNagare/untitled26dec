@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import re
 import secrets
@@ -30,6 +31,50 @@ _PROXY_HEADERS = (
     "X-Forwarded-Host",
     "Forwarded",
 )
+_LOG_LOCK = threading.Lock()
+
+
+def log_event(category: str, message: str) -> None:
+    """タイムスタンプ付きでブリッジの接続・診断ログを標準出力へ即時出力する。"""
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    with _LOG_LOCK:
+        print(f"[{ts}] [{category}] {message}", flush=True)
+
+
+def summarize_user_agent(ua: str) -> str:
+    """User-Agent 文字列から主要ブラウザ種別と OS を簡潔に要約する。"""
+    if not ua:
+        return "unknown"
+    lower = ua.lower()
+    if "duckduckgo" in lower or "ddg/" in lower:
+        browser = "DuckDuckGo"
+    elif "firefox" in lower or "fxios" in lower:
+        browser = "Firefox"
+    elif "edg" in lower:
+        browser = "Edge"
+    elif "opr/" in lower or "opera" in lower:
+        browser = "Opera"
+    elif "crios" in lower or "chrome" in lower:
+        browser = "Chrome"
+    elif "safari" in lower:
+        browser = "Safari"
+    else:
+        browser = ua[:36]
+
+    if "android" in lower:
+        os_name = "Android"
+    elif "iphone" in lower or "ipad" in lower or "ios" in lower:
+        os_name = "iOS"
+    elif "windows" in lower:
+        os_name = "Windows"
+    elif "mac os" in lower or "macintosh" in lower:
+        os_name = "macOS"
+    elif "linux" in lower:
+        os_name = "Linux"
+    else:
+        os_name = ""
+
+    return f"{browser}/{os_name}" if os_name else browser
 
 
 class LatestFrameBuffer:
@@ -72,8 +117,50 @@ class LatestFrameBuffer:
             return self._jpeg, self._seq
 
 
+class StreamStatsTracker:
+    """受信フレームの初回到着・定期 FPS ログをまとめて出力するための状態管理。"""
+
+    def __init__(self, log_interval_sec: float = 5.0, enabled: bool = True) -> None:
+        self._lock = threading.Lock()
+        self._log_interval_sec = log_interval_sec
+        self._enabled = enabled
+        self._total_frames = 0
+        self._window_frames = 0
+        self._window_start = 0.0
+        self._last_sender = ""
+
+    def record_frame(self, sender_label: str, byte_len: int) -> None:
+        """フレーム受信を記録し、初回および一定間隔ごとにサマリーログを出力する。"""
+        now = time.monotonic()
+        msg: str | None = None
+        with self._lock:
+            self._total_frames += 1
+            self._window_frames += 1
+            kb = byte_len / 1024.0
+            if self._total_frames == 1 or sender_label != self._last_sender:
+                self._last_sender = sender_label
+                self._window_start = now
+                self._window_frames = 0
+                msg = (
+                    f"First frame received from {sender_label} "
+                    f"({kb:.1f} KB, seq={self._total_frames})"
+                )
+            else:
+                elapsed = now - self._window_start
+                if elapsed >= self._log_interval_sec:
+                    fps = self._window_frames / max(elapsed, 1e-3)
+                    msg = (
+                        f"Receiving {fps:.1f} FPS from {sender_label} "
+                        f"(total={self._total_frames}, last={kb:.1f} KB)"
+                    )
+                    self._window_start = now
+                    self._window_frames = 0
+        if msg and self._enabled:
+            log_event("STREAM", msg)
+
+
 class CameraBridgeHTTPServer(ThreadingHTTPServer):
-    """共有の LatestFrameBuffer・認証トークン・HTTPS ポート情報を保持するマルチスレッドサーバー。"""
+    """共有の LatestFrameBuffer・認証トークン・非ブロッキング TLS・診断ログを保持するサーバー。"""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -86,21 +173,59 @@ class CameraBridgeHTTPServer(ThreadingHTTPServer):
         frame_buffer: LatestFrameBuffer | None = None,
         access_token: str | None = None,
         https_port: int | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        scheme_label: str = "HTTP",
+        verbose_logs: bool = True,
+        stats_tracker: StreamStatsTracker | None = None,
     ) -> None:
         self.frame_buffer = frame_buffer if frame_buffer is not None else LatestFrameBuffer()
         self.access_token = access_token or None
         self.https_port = https_port
+        self.ssl_context = ssl_context
+        self.scheme_label = scheme_label
+        self.verbose_logs = verbose_logs
+        self.stats_tracker = (
+            stats_tracker if stats_tracker is not None else StreamStatsTracker(enabled=verbose_logs)
+        )
         super().__init__(server_address, handler_cls)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        """ワーカースレッド内で TLS ハンドシェイクを実行し、accept スレッドの詰まりを防ぐ。"""
+        conn = request
+        if self.ssl_context is not None:
+            try:
+                conn.settimeout(10.0)
+                conn = self.ssl_context.wrap_socket(conn, server_side=True)
+                conn.settimeout(None)
+            except ssl.SSLError as exc:
+                if self.verbose_logs:
+                    ip = client_address[0] if client_address else "unknown"
+                    log_event(
+                        "TLS-ERROR",
+                        f"Handshake failed from {ip}: {exc} "
+                        "(ブラウザが自己署名証明書を拒否/中断した可能性があります → DuckDuckGo/Firefox は no_camera_tunnel.bat を推奨)",
+                    )
+                self.shutdown_request(request)
+                return
+            except OSError as exc:
+                if self.verbose_logs:
+                    ip = client_address[0] if client_address else "unknown"
+                    log_event("TLS-ERROR", f"Socket closed during TLS handshake from {ip}: {exc}")
+                self.shutdown_request(request)
+                return
+
+        super().process_request_thread(conn, client_address)
 
 
 class CameraBridgeHandler(BaseHTTPRequestHandler):
-    """モバイル送信画面 (/)・JPEG 受信 (POST /frame)・配信 (/frame, /stream.mjpg) を処理するハンドラ。"""
+    """モバイル送信画面 (/)・クライアント診断ログ (POST /client-log)・JPEG 受信/配信を処理する。"""
 
     protocol_version = "HTTP/1.1"
     MAX_FRAME_BYTES = 5 * 1024 * 1024
+    MAX_CLIENT_LOG_BYTES = 16 * 1024
 
     def log_message(self, format: str, *args: Any) -> None:
-        """毎フレーム発生するアクセスログを抑制する。"""
+        """標準の毎フレームアクセスログは抑制し、構造化ログへ一本化する。"""
         del format, args
 
     @property
@@ -111,6 +236,28 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
     @property
     def _buffer(self) -> LatestFrameBuffer:
         return self._bridge_server.frame_buffer
+
+    def _emit_log(self, category: str, message: str) -> None:
+        """サーバーのログ出力設定が有効な場合のみターミナルへログを表示する。"""
+        if self._bridge_server.verbose_logs:
+            log_event(category, message)
+
+    def _client_descriptor(self) -> str:
+        """接続元 IP・経路（Tunnel / HTTPS / HTTP）・ブラウザ要約を整形して返す。"""
+        cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+        xff = (self.headers.get("X-Forwarded-For") or "").strip()
+        if cf_ip:
+            via = "Tunnel"
+            peer = cf_ip
+        elif xff:
+            via = "Proxy"
+            peer = xff.split(",", 1)[0].strip()
+        else:
+            via = self._bridge_server.scheme_label
+            peer = str(self.client_address[0]) if self.client_address else "unknown"
+
+        ua_short = summarize_user_agent(self.headers.get("User-Agent") or "")
+        return f"{peer} via {via} ({ua_short})"
 
     def _is_direct_local_request(self) -> bool:
         """トンネルやプロキシを経由しないローカル PC からの直接アクセスか判定する。"""
@@ -150,6 +297,11 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
 
     def _send_forbidden(self) -> None:
         """認証トークン不一致時に 403 Forbidden を返し、Keep-Alive 境界崩れを防ぐため接続を閉じる。"""
+        self._emit_log(
+            "AUTH-DENIED",
+            f"403 {self.command} {self.path.split('?', 1)[0]} from {self._client_descriptor()} "
+            "(missing or invalid token)",
+        )
         self.close_connection = True
         body = (
             "Forbidden: valid session token is required. "
@@ -183,7 +335,8 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _serve_mobile_page(self) -> None:
-        """スマホブラウザ用のカメラ送信 UI ページを返す。"""
+        """スマホブラウザ用のカメラ送信 UI ページを返し、接続ログを記録する。"""
+        self._emit_log("CONNECT", f"GET {self.path.split('?', 1)[0]} -> 200 OK from {self._client_descriptor()}")
         html = render_mobile_sender_html(
             https_port=self._bridge_server.https_port,
             require_token=bool(self._bridge_server.access_token),
@@ -216,6 +369,8 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
 
     def _serve_mjpeg_stream(self) -> None:
         """最新フレーム更新のたびに multipart/x-mixed-replace で MJPEG 配信する。"""
+        desc = self._client_descriptor()
+        self._emit_log("GAME", f"MJPEG viewer connected: {desc}")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=untitled26decframe")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -239,7 +394,36 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b"\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self._emit_log("GAME", f"MJPEG viewer disconnected: {desc}")
             return
+
+    def _handle_client_log(self) -> None:
+        """スマホブラウザから送信された診断ログ (POST /client-log) を PC ターミナルへ表示する。"""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+
+        if length <= 0 or length > self.MAX_CLIENT_LOG_BYTES:
+            self.close_connection = True
+            self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"", {"Connection": "close"})
+            return
+
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"")
+            return
+
+        level = str(payload.get("level", "info")).upper()[:8]
+        event = str(payload.get("event", "log"))[:48]
+        detail = str(payload.get("detail", ""))[:320]
+        self._emit_log(
+            "PHONE",
+            f"[{level}] {event}: {detail} ({self._client_descriptor()})",
+        )
+        self._send_bytes(HTTPStatus.NO_CONTENT, "", b"")
 
     def do_GET(self) -> None:
         """パスに応じてモバイル UI・ヘルスチェック・単発 JPEG・MJPEG ストリームへ振り分ける。"""
@@ -256,16 +440,22 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
             self._serve_latest_frame()
         elif path == "/stream.mjpg":
             self._serve_mjpeg_stream()
+        elif path == "/favicon.ico":
+            self._send_bytes(HTTPStatus.NO_CONTENT, "", b"")
         else:
             self._send_bytes(HTTPStatus.NOT_FOUND, "", b"")
 
     def do_POST(self) -> None:
-        """POST /frame で送られた JPEG バイト列を最新フレームバッファへ上書き格納する。"""
+        """POST /frame（JPEG フレーム）および POST /client-log（ブラウザ診断ログ）を処理する。"""
         if not self._is_authorized():
             self._send_forbidden()
             return
 
         path = self.path.split("?", 1)[0]
+        if path == "/client-log":
+            self._handle_client_log()
+            return
+
         if path != "/frame":
             self.close_connection = True
             self._send_bytes(HTTPStatus.NOT_FOUND, "", b"", {"Connection": "close"})
@@ -281,7 +471,9 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
             self._send_bytes(HTTPStatus.BAD_REQUEST, "", b"", {"Connection": "close"})
             return
 
-        seq = self._buffer.update(self.rfile.read(length))
+        data = self.rfile.read(length)
+        seq = self._buffer.update(data)
+        self._bridge_server.stats_tracker.record_frame(self._client_descriptor(), len(data))
         self._send_bytes(HTTPStatus.NO_CONTENT, "", b"", {"X-Frame-Seq": str(seq)})
 
 
@@ -337,8 +529,9 @@ def find_cloudflared_binary(
 class CloudflareQuickTunnel:
     """cloudflared Quick Tunnel 子プロセスを起動・監視・終了するラッパー。"""
 
-    def __init__(self, binary_path: Path) -> None:
+    def __init__(self, binary_path: Path, verbose_logs: bool = True) -> None:
         self._binary_path = binary_path
+        self._verbose_logs = verbose_logs
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
         self._url_ready = threading.Event()
@@ -386,7 +579,7 @@ class CloudflareQuickTunnel:
         )
 
     def _consume_output(self) -> None:
-        """cloudflared の標準出力・エラー出力を読み続け、公開 URL 出現を検知する。"""
+        """cloudflared の出力を監視し、公開 URL の抽出と主要ステータス・エラーのログ出力を行う。"""
         assert self._proc is not None
         stream = self._proc.stdout
         if stream is None:
@@ -394,15 +587,29 @@ class CloudflareQuickTunnel:
         try:
             for line in stream:
                 stripped = line.strip()
-                if stripped:
-                    self._recent_lines.append(stripped)
-                    if len(self._recent_lines) > 40:
-                        self._recent_lines.pop(0)
-                    if not self._url_ready.is_set():
-                        url = extract_trycloudflare_url(stripped)
-                        if url:
-                            self._public_url = url
-                            self._url_ready.set()
+                if not stripped:
+                    continue
+                self._recent_lines.append(stripped)
+                if len(self._recent_lines) > 40:
+                    self._recent_lines.pop(0)
+                if not self._url_ready.is_set():
+                    url = extract_trycloudflare_url(stripped)
+                    if url:
+                        self._public_url = url
+                        self._url_ready.set()
+                if self._verbose_logs:
+                    lower = stripped.lower()
+                    if any(
+                        kw in lower
+                        for kw in (
+                            "registered tunnel connection",
+                            "err ",
+                            "error",
+                            "failed",
+                            "unregistered tunnel connection",
+                        )
+                    ):
+                        log_event("TUNNEL", stripped)
         except OSError:
             return
 
@@ -430,8 +637,10 @@ def create_bridge_server(
     frame_buffer: LatestFrameBuffer | None = None,
     access_token: str | None = None,
     https_port: int | None = None,
+    verbose_logs: bool = False,
+    stats_tracker: StreamStatsTracker | None = None,
 ) -> CameraBridgeHTTPServer:
-    """カメラブリッジ HTTP（または TLS 証明書付き HTTPS）サーバーを生成する。
+    """カメラブリッジ HTTP（または非ブロッキング TLS 付き HTTPS）サーバーを生成する。
 
     Args:
         host: 待受ネットワークインターフェース（"0.0.0.0" で全 NIC 待受）。
@@ -441,19 +650,27 @@ def create_bridge_server(
         frame_buffer: 複数サーバー間で共有するフレームバッファ（省略時は新規作成）。
         access_token: 外部・トンネルアクセス時に要求する任意セッション認証トークン。
         https_port: HTTP ページから案内する対向 HTTPS ポート番号（任意）。
+        verbose_logs: 接続・TLS・スマホ診断ログを標準出力へ出すか。
+        stats_tracker: HTTP/HTTPS 間で共有するフレーム受信統計トラッカー（任意）。
     """
-    server = CameraBridgeHTTPServer(
+    ssl_ctx: ssl.SSLContext | None = None
+    scheme_label = "HTTP"
+    if cert_path is not None:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path) if key_path else None)
+        scheme_label = "HTTPS"
+
+    return CameraBridgeHTTPServer(
         (host, port),
         CameraBridgeHandler,
         frame_buffer=frame_buffer,
         access_token=access_token,
         https_port=https_port,
+        ssl_context=ssl_ctx,
+        scheme_label=scheme_label,
+        verbose_logs=verbose_logs,
+        stats_tracker=stats_tracker,
     )
-    if cert_path is not None:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path) if key_path else None)
-        server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    return server
 
 
 def _append_token_query(url: str, token: str | None) -> str:
@@ -520,6 +737,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable terminal QR code display.",
     )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress live connection and phone diagnostic logs.",
+    )
     return parser.parse_args()
 
 
@@ -530,6 +752,8 @@ def _start_auto_https_server(
     local_ips: list[str],
     shared_buffer: LatestFrameBuffer,
     access_token: str | None,
+    verbose_logs: bool,
+    stats_tracker: StreamStatsTracker,
 ) -> tuple[CameraBridgeHTTPServer | None, threading.Thread | None]:
     """LAN ブラウザ向けに自己署名証明書付き HTTPS サーバーを副待受で起動する。"""
     try:
@@ -548,6 +772,8 @@ def _start_auto_https_server(
                 key_path=key_path,
                 frame_buffer=shared_buffer,
                 access_token=access_token,
+                verbose_logs=verbose_logs,
+                stats_tracker=stats_tracker,
             )
             break
         except OSError as exc:
@@ -563,8 +789,9 @@ def _start_auto_https_server(
 
 
 def main() -> int:
-    """ブリッジサーバーを起動し、接続 URL・QR コードを表示して待機する。"""
+    """ブリッジサーバーを起動し、接続 URL・QR コード・リアルタイム接続ログを表示して待機する。"""
     args = parse_args()
+    verbose_logs = not args.quiet
     local_ips = detect_local_ips()
     access_token: str | None = None
     if not args.no_token:
@@ -574,6 +801,7 @@ def main() -> int:
             access_token = secrets.token_urlsafe(18)
 
     shared_buffer = LatestFrameBuffer()
+    shared_stats = StreamStatsTracker(enabled=verbose_logs)
     https_server: CameraBridgeHTTPServer | None = None
     https_thread: threading.Thread | None = None
     tunnel: CloudflareQuickTunnel | None = None
@@ -586,6 +814,8 @@ def main() -> int:
         args.key,
         frame_buffer=shared_buffer,
         access_token=access_token,
+        verbose_logs=verbose_logs,
+        stats_tracker=shared_stats,
     )
     actual_port = primary_server.server_address[1]
 
@@ -597,6 +827,8 @@ def main() -> int:
             local_ips=local_ips,
             shared_buffer=shared_buffer,
             access_token=access_token,
+            verbose_logs=verbose_logs,
+            stats_tracker=shared_stats,
         )
         if https_server is not None:
             actual_https_port = https_server.server_address[1]
@@ -621,7 +853,7 @@ def main() -> int:
                     https_server.server_close()
                 return 1
             print("Starting Cloudflare Quick Tunnel (trusted HTTPS for Firefox / DuckDuckGo / Safari)...")
-            tunnel = CloudflareQuickTunnel(binary)
+            tunnel = CloudflareQuickTunnel(binary, verbose_logs=verbose_logs)
             try:
                 raw_tunnel_url = tunnel.start(f"http://127.0.0.1:{actual_port}")
                 tunnel_url = _append_token_query(raw_tunnel_url, access_token)
@@ -677,6 +909,9 @@ def main() -> int:
         print("     * For Firefox (Android) / DuckDuckGo: use no_camera_tunnel.bat (or --tunnel)")
         print(f"       or Android USB: adb reverse tcp:{actual_port} tcp:{actual_port} -> http://localhost:{actual_port}")
     print("  2) Keep this window open, then launch Untitled26Dec with: play_no_camera.bat")
+    print("  3) Live connection & phone diagnostic logs will appear below:")
+    print("     (If NOTHING appears here when opening the URL on your phone,")
+    print("      your phone could not reach this PC — check Windows Firewall / Wi-Fi / Tunnel.)")
     print("  Press Ctrl+C to stop.")
     print("============================================================")
 
