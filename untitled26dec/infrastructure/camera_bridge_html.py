@@ -1,4 +1,4 @@
-"""スマホブラウザ（Chrome / Firefox / DuckDuckGo / Safari）向けカメラ送信＆診断ログ HTML 定義。"""
+"""スマホブラウザ（Chrome / Firefox / DuckDuckGo / Safari）向け高速カメラ送信＆診断ログ HTML 定義。"""
 
 from __future__ import annotations
 
@@ -41,6 +41,15 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       transform: scaleX(-1);
     }
     .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .preset-row {
+      display: flex; align-items: center; gap: 6px; margin-top: 8px;
+      font-size: 11px; color: var(--muted);
+    }
+    .preset-row select {
+      flex: 1; padding: 6px 8px; border-radius: 6px;
+      background: #101725; color: var(--text); border: 1px solid var(--border);
+      font-size: 12px;
+    }
     button, a.btn-link {
       flex: 1; min-width: 100px; padding: 11px 12px;
       border-radius: 8px; border: 1px solid var(--border);
@@ -80,7 +89,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     }
     .log-actions { display: flex; gap: 6px; }
     .log-body {
-      max-height: 185px; overflow-y: auto; padding: 8px 10px;
+      max-height: 175px; overflow-y: auto; padding: 8px 10px;
       font-family: ui-monospace, Consolas, monospace; font-size: 11px; line-height: 1.45;
       white-space: pre-wrap; word-break: break-all;
     }
@@ -93,7 +102,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
 </head>
 <body data-https-port="__HTTPS_PORT__" data-require-token="__REQUIRE_TOKEN__">
   <h1>Untitled26Dec CAMERA</h1>
-  <div class="sub">Low-latency JPEG streamer for Untitled26Dec PC (Chrome / Firefox / DuckDuckGo / Safari)</div>
+  <div class="sub">Pipelined low-latency JPEG streamer (Chrome / Firefox / DuckDuckGo / Safari)</div>
 
   <noscript>
     <div class="card" style="border-color:#ff4655; color:#ffd4d8; font-size:13px;">
@@ -107,6 +116,14 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       <button id="startBtn" class="primary">Start Camera</button>
       <button id="flipBtn">Flip Camera</button>
       <button id="stopBtn" class="stop">Stop</button>
+    </div>
+    <div class="preset-row">
+      <label for="qualityPreset">画質 / 速度:</label>
+      <select id="qualityPreset">
+        <option value="fast">高速優先 (320px / 軽量・トンネル推奨)</option>
+        <option value="balanced" selected>バランス (426px / 既定・快適)</option>
+        <option value="sharp">高精細 (640px / LAN向け)</option>
+      </select>
     </div>
     <div id="status" class="status">Initializing page...</div>
     <div id="warn" class="warn"></div>
@@ -125,7 +142,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     </div>
 
     <div id="hint" class="hint">
-      Firefox / DuckDuckGo では正規 HTTPS トンネル（PC側: no_camera_tunnel.bat）または USB接続 (adb reverse) の利用が最も安定します。
+      Start Camera で PC 側のゲームが自動起動し、Stop で自動終了します。カクつく場合は「高速優先 (320px)」をお試しください。
     </div>
   </div>
 
@@ -138,22 +155,40 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     const statusEl = document.getElementById("status");
     const warnEl = document.getElementById("warn");
     const debugLogEl = document.getElementById("debugLog");
+    const qualitySelect = document.getElementById("qualityPreset");
     const httpsSwitchLink = document.getElementById("httpsSwitchLink");
     const httpsPort = document.body.dataset.httpsPort || "";
     const authToken = new URLSearchParams(window.location.search).get("token") || "";
+    const clientSessionId = Math.random().toString(36).slice(2, 10);
+
+    const PRESETS = {
+      fast:     { width: 320, quality: 0.45, maxInFlight: 3, minIntervalMs: 30 },
+      balanced: { width: 426, quality: 0.50, maxInFlight: 3, minIntervalMs: 33 },
+      sharp:    { width: 640, quality: 0.65, maxInFlight: 2, minIntervalMs: 33 }
+    };
 
     let stream = null;
     let running = false;
     let starting = false;
     let facingMode = "user";
     let sentFrames = 0;
+    let clientSeq = 0;
+    let inFlight = 0;
     let fpsFrames = 0;
     let lastFpsTime = performance.now();
+    let lastStatusRenderAt = 0;
+    let lastFrameW = 0;
+    let lastFrameH = 0;
+    let lastFrameKb = 0;
     let currentFps = 0;
     let wakeLockSentinel = null;
     let usedDataUrlFallback = false;
     let lastUploadErrLogAt = 0;
     const logHistory = [];
+
+    function activePreset() {
+      return PRESETS[qualitySelect.value] || PRESETS.balanced;
+    }
 
     function nowStamp() {
       const d = new Date();
@@ -177,31 +212,40 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       debugLogEl.scrollTop = debugLogEl.scrollHeight;
     }
 
-    function sendClientLog(level, eventName, detail) {
+    function sendJsonPost(path, payloadObj) {
       const headers = { "Content-Type": "application/json" };
       if (authToken) {
         headers["X-Bridge-Token"] = authToken;
       }
-      const payload = JSON.stringify({
+      const body = JSON.stringify(payloadObj);
+      try {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 2500) : null;
+        return fetch(path, {
+          method: "POST",
+          headers,
+          body,
+          keepalive: true,
+          signal: controller ? controller.signal : undefined
+        }).catch(() => null).finally(() => {
+          if (timer !== null) clearTimeout(timer);
+        });
+      } catch (_) {
+        return Promise.resolve(null);
+      }
+    }
+
+    function sendClientLog(level, eventName, detail) {
+      sendJsonPost("/client-log", {
         level: String(level || "info"),
         event: String(eventName || "log"),
         detail: String(detail || "")
       });
-      try {
-        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
-        fetch("/client-log", {
-          method: "POST",
-          headers,
-          body: payload,
-          keepalive: true,
-          signal: controller ? controller.signal : undefined
-        }).catch(() => {}).finally(() => {
-          if (timer !== null) clearTimeout(timer);
-        });
-      } catch (_) {
-        // Non-blocking diagnostic best effort
-      }
+    }
+
+    function sendBridgeControl(action) {
+      appendLog("info", "control -> PC: " + action);
+      return sendJsonPost("/control", { action: String(action) });
     }
 
     function reportEvent(level, eventName, detail) {
@@ -288,15 +332,18 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
     }
 
     async function acquireCameraStream(preferredFacing) {
+      const p = activePreset();
+      const idealW = Math.max(320, p.width);
+      const idealH = Math.round(idealW * 9 / 16);
       // Progressive fallback: avoid strict max frameRate constraints that can fail on Firefox/mobile sensors.
       const candidates = [
         {
-          label: "ideal-640x360-30fps-" + preferredFacing,
+          label: "ideal-" + idealW + "x" + idealH + "-30fps-" + preferredFacing,
           constraints: {
             video: {
               facingMode: { ideal: preferredFacing },
-              width: { ideal: 640 },
-              height: { ideal: 360 },
+              width: { ideal: idealW },
+              height: { ideal: idealH },
               frameRate: { ideal: 30 }
             },
             audio: false
@@ -361,12 +408,12 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       return "カメラ起動に失敗しました: " + detail;
     }
 
-    async function startCamera() {
+    async function startCamera(notifyControl = true) {
       if (starting) return;
       starting = true;
       clearWarn();
-      stopCamera();
-      reportEvent("info", "camera_start_requested", "facing=" + facingMode + " secure=" + window.isSecureContext);
+      stopCamera(false);
+      reportEvent("info", "camera_start_requested", "facing=" + facingMode + " preset=" + qualitySelect.value + " secure=" + window.isSecureContext);
 
       if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         let guidance =
@@ -399,7 +446,11 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
         sentFrames = 0;
         fpsFrames = 0;
         lastFpsTime = performance.now();
+        lastStatusRenderAt = 0;
         await requestWakeLock();
+        if (notifyControl) {
+          sendBridgeControl("start");
+        }
         statusEl.textContent = "Streaming...";
         starting = false;
         streamLoop();
@@ -412,7 +463,7 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       }
     }
 
-    function stopCamera() {
+    function stopCamera(notifyControl = true) {
       const wasRunning = running;
       running = false;
       if (stream) {
@@ -424,6 +475,9 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       statusEl.textContent = "Stopped";
       if (wasRunning) {
         reportEvent("info", "camera_stopped", "totalFrames=" + sentFrames);
+        if (notifyControl) {
+          sendBridgeControl("stop");
+        }
       }
     }
 
@@ -483,34 +537,83 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
       });
     }
 
-    async function postFrame(blob) {
-      const headers = { "Content-Type": "image/jpeg" };
+    function dispatchFrameUpload(blob, w, h) {
+      clientSeq++;
+      const seqId = clientSeq;
+      const headers = {
+        "Content-Type": "image/jpeg",
+        "X-Client-Seq": String(seqId),
+        "X-Client-Session": clientSessionId
+      };
       if (authToken) {
         headers["X-Bridge-Token"] = authToken;
       }
       const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), 2500) : null;
-      try {
-        return await fetch("/frame", {
-          method: "POST",
-          headers,
-          body: blob,
-          signal: controller ? controller.signal : undefined
-        });
-      } finally {
+      inFlight++;
+      fetch("/frame", {
+        method: "POST",
+        headers,
+        body: blob,
+        signal: controller ? controller.signal : undefined
+      }).then(resp => {
+        if (resp.status === 403) {
+          showWarn("認証トークンが無効または期限切れです。PC 側の最新 URL / QR コードから開き直してください。");
+          reportEvent("error", "upload_forbidden", "HTTP 403 from POST /frame");
+          stopCamera(false);
+          statusEl.textContent = "Error: Invalid session token (403)";
+          return;
+        }
+        if (!resp.ok && resp.status !== 204) {
+          throw new Error("HTTP " + resp.status);
+        }
+        sentFrames++;
+        fpsFrames++;
+        lastFrameW = w;
+        lastFrameH = h;
+        lastFrameKb = blob.size / 1024;
+        if (sentFrames === 1) {
+          reportEvent("ok", "first_frame_sent", w + "x" + h + " (" + lastFrameKb.toFixed(1) + " KB)");
+        }
+        const now = performance.now();
+        if (now - lastFpsTime >= 1000) {
+          currentFps = Math.round((fpsFrames * 1000) / (now - lastFpsTime));
+          fpsFrames = 0;
+          lastFpsTime = now;
+        }
+        // Throttle DOM updates to ~4Hz to avoid mobile WebView layout stalls
+        if (running && now - lastStatusRenderAt >= 250) {
+          lastStatusRenderAt = now;
+          statusEl.textContent =
+            "LIVE " + lastFrameW + "x" + lastFrameH + " | " + currentFps + " FPS | " +
+            lastFrameKb.toFixed(1) + " KB | q=" + inFlight;
+        }
+      }).catch(e => {
+        const now = performance.now();
+        if (running && now - lastUploadErrLogAt >= 4000) {
+          lastUploadErrLogAt = now;
+          appendLog("warn", "POST /frame retrying: " + (e && e.message ? e.message : String(e)));
+        }
+        if (running && now - lastStatusRenderAt >= 250) {
+          lastStatusRenderAt = now;
+          statusEl.textContent = "Connection retrying...";
+        }
+      }).finally(() => {
+        inFlight = Math.max(0, inFlight - 1);
         if (timer !== null) clearTimeout(timer);
-      }
+      });
     }
 
     async function streamLoop() {
-      const targetWidth = 640;
-      const jpegQuality = 0.70;
-      const minIntervalMs = 33; // ~30fps cap to prevent WebView memory/GC starvation
-
       while (running) {
+        const preset = activePreset();
+        if (inFlight >= preset.maxInFlight) {
+          await new Promise(r => setTimeout(r, 12));
+          continue;
+        }
         const frameStart = performance.now();
         if (video.readyState >= 2 && video.videoWidth > 0) {
-          const scale = Math.min(1.0, targetWidth / video.videoWidth);
+          const scale = Math.min(1.0, preset.width / video.videoWidth);
           const w = Math.max(1, Math.round(video.videoWidth * scale));
           const h = Math.max(1, Math.round(video.videoHeight * scale));
           if (canvas.width !== w || canvas.height !== h) {
@@ -519,50 +622,18 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
           }
           ctx.drawImage(video, 0, 0, w, h);
 
-          const blob = await encodeCanvasJpeg(jpegQuality);
+          const blob = await encodeCanvasJpeg(preset.quality);
           if (!blob) {
             reportEvent("warn", "encode_failed", "Canvas JPEG encoding returned null; retrying...");
             await new Promise(r => setTimeout(r, 200));
             continue;
           }
           if (running) {
-            try {
-              const resp = await postFrame(blob);
-              if (resp.status === 403) {
-                showWarn("認証トークンが無効または期限切れです。PC 側の最新 URL / QR コードから開き直してください。");
-                reportEvent("error", "upload_forbidden", "HTTP 403 from POST /frame");
-                stopCamera();
-                statusEl.textContent = "Error: Invalid session token (403)";
-                return;
-              }
-              if (!resp.ok && resp.status !== 204) {
-                throw new Error("HTTP " + resp.status);
-              }
-              sentFrames++;
-              fpsFrames++;
-              if (sentFrames === 1) {
-                reportEvent("ok", "first_frame_sent", w + "x" + h + " (" + (blob.size / 1024).toFixed(1) + " KB)");
-              }
-              const now = performance.now();
-              if (now - lastFpsTime >= 1000) {
-                currentFps = Math.round((fpsFrames * 1000) / (now - lastFpsTime));
-                fpsFrames = 0;
-                lastFpsTime = now;
-              }
-              statusEl.textContent = `LIVE ${w}x${h} | ${currentFps} FPS | frames: ${sentFrames}`;
-              const spent = performance.now() - frameStart;
-              const waitMs = Math.max(8, Math.round(minIntervalMs - spent));
-              await new Promise(r => setTimeout(r, waitMs));
-            } catch (e) {
-              const now = performance.now();
-              if (now - lastUploadErrLogAt >= 4000) {
-                lastUploadErrLogAt = now;
-                appendLog("warn", "POST /frame retrying: " + (e && e.message ? e.message : String(e)));
-              }
-              statusEl.textContent = "Connection retrying...";
-              await new Promise(r => setTimeout(r, 300));
-            }
+            dispatchFrameUpload(blob, w, h);
           }
+          const spent = performance.now() - frameStart;
+          const waitMs = Math.max(8, Math.round(preset.minIntervalMs - spent));
+          await new Promise(r => setTimeout(r, waitMs));
         } else {
           await new Promise(r => setTimeout(r, 50));
         }
@@ -581,14 +652,18 @@ _MOBILE_SENDER_HTML_TEMPLATE = """<!doctype html>
         requestWakeLock();
       }
     });
-    window.addEventListener("pagehide", stopCamera);
+    window.addEventListener("pagehide", () => stopCamera(true));
 
-    document.getElementById("startBtn").addEventListener("click", startCamera);
-    document.getElementById("stopBtn").addEventListener("click", stopCamera);
+    document.getElementById("startBtn").addEventListener("click", () => startCamera(true));
+    document.getElementById("stopBtn").addEventListener("click", () => stopCamera(true));
     document.getElementById("flipBtn").addEventListener("click", () => {
       facingMode = facingMode === "user" ? "environment" : "user";
       appendLog("info", "flipCamera -> " + facingMode);
-      if (running) startCamera();
+      if (running) startCamera(false);
+    });
+    qualitySelect.addEventListener("change", () => {
+      const p = activePreset();
+      reportEvent("info", "preset_changed", qualitySelect.value + " (" + p.width + "px q=" + p.quality + ")");
     });
     document.getElementById("pingBtn").addEventListener("click", pingServer);
     document.getElementById("clearLogBtn").addEventListener("click", () => {
