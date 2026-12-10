@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
+import hashlib
 import json
 import re
 import secrets
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -26,6 +29,8 @@ from untitled26dec.infrastructure.terminal_qr import render_terminal_qr
 from untitled26dec.infrastructure.tls_certs import ensure_self_signed_cert
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_PUBLIC_ICON_PATHS = ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png")
 _PROXY_HEADERS = (
     "CF-Connecting-IP",
     "CF-Ray",
@@ -77,6 +82,45 @@ def summarize_user_agent(ua: str) -> str:
         os_name = ""
 
     return f"{browser}/{os_name}" if os_name else browser
+
+
+def _unmask_ws_payload(data: bytes, mask: bytes) -> bytes:
+    """RFC 6455 クライアントフレームの 4 バイトマスクを C 速度で高速解除する。"""
+    if not data:
+        return b""
+    n = len(data)
+    repeated = (mask * ((n // 4) + 1))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(repeated, "big")).to_bytes(n, "big")
+
+
+def _read_exact(stream: Any, length: int) -> bytes | None:
+    """ストリームから厳密に length バイトを読み取る（EOF 時は None）。"""
+    if length == 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _encode_ws_frame(opcode: int, payload: bytes = b"") -> bytes:
+    """サーバー→クライアント向け（マスクなし）RFC 6455 WebSocket フレームを生成する。"""
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    return bytes(header) + payload
 
 
 class LatestFrameBuffer:
@@ -563,23 +607,129 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
         ).encode("utf-8")
         self._send_bytes(HTTPStatus.OK, "application/json", resp_body)
 
+    def _serve_websocket_stream(self) -> None:
+        """RFC 6455 バイナリ WebSocket (/ws) でスマホから低遅延 JPEG フレームを連続受信する。"""
+        ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+        if not ws_key or upgrade != "websocket":
+            self._send_bytes(HTTPStatus.BAD_REQUEST, "text/plain; charset=utf-8", b"WebSocket upgrade required.\n")
+            return
+
+        accept = base64.b64encode(hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        ).encode("ascii")
+        self.wfile.write(resp)
+        self.wfile.flush()
+        self.close_connection = True
+
+        desc = self._client_descriptor()
+        self._emit_log("WS", f"WebSocket camera stream connected: {desc}")
+        fragments: list[bytes] = []
+        frag_opcode = 0
+        try:
+            while True:
+                hdr = _read_exact(self.rfile, 2)
+                if hdr is None:
+                    break
+                b1, b2 = hdr[0], hdr[1]
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
+
+                if length == 126:
+                    ext = _read_exact(self.rfile, 2)
+                    if ext is None:
+                        break
+                    length = struct.unpack("!H", ext)[0]
+                elif length == 127:
+                    ext = _read_exact(self.rfile, 8)
+                    if ext is None:
+                        break
+                    length = struct.unpack("!Q", ext)[0]
+
+                if length > self.MAX_FRAME_BYTES:
+                    self.wfile.write(_encode_ws_frame(0x8))
+                    self.wfile.flush()
+                    break
+
+                mask_key = _read_exact(self.rfile, 4) if masked else b""
+                if masked and mask_key is None:
+                    break
+
+                payload = _read_exact(self.rfile, length)
+                if payload is None:
+                    break
+                if masked and mask_key:
+                    payload = _unmask_ws_payload(payload, mask_key)
+
+                if opcode == 0x8:  # Close
+                    try:
+                        self.wfile.write(_encode_ws_frame(0x8))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    break
+                if opcode == 0x9:  # Ping -> Pong
+                    self.wfile.write(_encode_ws_frame(0xA, payload[:125]))
+                    self.wfile.flush()
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+
+                if opcode in (0x1, 0x2):
+                    if fin:
+                        message_opcode = opcode
+                        message_bytes = payload
+                    else:
+                        frag_opcode = opcode
+                        fragments = [payload]
+                        continue
+                elif opcode == 0x0:  # Continuation
+                    fragments.append(payload)
+                    if not fin:
+                        continue
+                    message_opcode = frag_opcode
+                    message_bytes = b"".join(fragments)
+                    fragments.clear()
+                else:
+                    continue
+
+                if message_opcode == 0x2 and message_bytes:
+                    self._buffer.update(message_bytes)
+                    self._bridge_server.stats_tracker.record_frame(f"{desc} [WS]", len(message_bytes))
+                    if self._bridge_server.game_controller is not None:
+                        self._bridge_server.game_controller.start(trigger="first_frame", from_frame=True)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            self._emit_log("WS", f"WebSocket camera stream disconnected: {desc}")
+
     def do_GET(self) -> None:
-        """パスに応じてモバイル UI・ヘルスチェック・単発 JPEG・MJPEG ストリームへ振り分ける。"""
+        """パスに応じてモバイル UI・WebSocket・ヘルスチェック・単発 JPEG・MJPEG へ振り分ける。"""
+        path = self.path.split("?", 1)[0]
+        if path in _PUBLIC_ICON_PATHS:
+            self._send_bytes(HTTPStatus.NO_CONTENT, "", b"")
+            return
+
         if not self._is_authorized():
             self._send_forbidden()
             return
 
-        path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             self._serve_mobile_page()
+        elif path == "/ws":
+            self._serve_websocket_stream()
         elif path == "/health":
             self._serve_health()
         elif path in ("/frame", "/frame.jpg"):
             self._serve_latest_frame()
         elif path == "/stream.mjpg":
             self._serve_mjpeg_stream()
-        elif path == "/favicon.ico":
-            self._send_bytes(HTTPStatus.NO_CONTENT, "", b"")
         else:
             self._send_bytes(HTTPStatus.NOT_FOUND, "", b"")
 
@@ -692,8 +842,8 @@ class CloudflareQuickTunnel:
     def public_url(self) -> str | None:
         return self._public_url
 
-    def start(self, local_url: str, timeout: float = 25.0) -> str:
-        """Quick Tunnel を起動し、発行された https://*.trycloudflare.com URL を返す。"""
+    def start(self, local_url: str, timeout: float = 25.0, max_attempts: int = 3) -> str:
+        """Quick Tunnel を起動し、一時的な 429 制限時は自動リトライして公開 HTTPS URL を返す。"""
         cmd = [
             str(self._binary_path),
             "tunnel",
@@ -701,31 +851,49 @@ class CloudflareQuickTunnel:
             local_url,
             "--no-autoupdate",
         ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-        self._reader_thread = threading.Thread(target=self._consume_output, daemon=True)
-        self._reader_thread.start()
+        last_tail = ""
+        for attempt in range(1, max(1, max_attempts) + 1):
+            self._url_ready.clear()
+            self._public_url = None
+            self._recent_lines.clear()
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            self._reader_thread = threading.Thread(target=self._consume_output, daemon=True)
+            self._reader_thread.start()
 
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._url_ready.wait(timeout=0.2):
-                assert self._public_url is not None
-                return self._public_url
-            if self._proc.poll() is not None:
-                break
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self._url_ready.wait(timeout=0.2):
+                    assert self._public_url is not None
+                    return self._public_url
+                if self._proc.poll() is not None:
+                    break
 
-        self.stop()
-        tail = "\n".join(self._recent_lines[-8:])
+            self.stop()
+            last_tail = "\n".join(self._recent_lines[-8:])
+            is_rate_limited = "429" in last_tail or "tunnelstore" in last_tail.lower()
+            if attempt < max_attempts and is_rate_limited:
+                wait_sec = attempt * 2.5
+                if self._verbose_logs:
+                    log_event(
+                        "TUNNEL",
+                        f"Quick Tunnel returned temporary 429 (attempt {attempt}/{max_attempts}); "
+                        f"retrying in {wait_sec:.1f}s...",
+                    )
+                time.sleep(wait_sec)
+                continue
+            break
+
         raise RuntimeError(
             "Failed to start Cloudflare Quick Tunnel within timeout.\n"
-            + (f"cloudflared output:\n{tail}" if tail else "Check network/proxy settings.")
+            + (f"cloudflared output:\n{last_tail}" if last_tail else "Check network/proxy settings.")
         )
 
     def _consume_output(self) -> None:
