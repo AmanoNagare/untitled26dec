@@ -188,12 +188,12 @@ untitled26dec/
 ├── no_camera_tunnel.bat / .ps1                # WebカメラなしPC向け正規HTTPSトンネル起動（Firefox/DuckDuckGo推奨）
 ├── play_no_camera.bat / .ps1                  # WebカメラなしPC向け手動ゲーム起動ランチャー
 ├── main.py                                    # エントリーポイント・依存性組み立て・互換ファサード
-├── camera_bridge.py                           # HTTP/HTTPS・MJPEG カメラ中継サーバー（自動起動・トークン・トンネル・QR対応）
+├── camera_bridge.py                           # HTTP/HTTPS・WebSocket(/ws)・MJPEG カメラ中継サーバー（自動起動・トークン・トンネル・QR対応）
 ├── camera_sender.py                           # 別PC・テスト用カメラ送信CLI（--dummy対応）
 ├── generate_stages.py                         # 組み込み3ステージ（easy/normal/hard）生成CLI
 ├── models/                                    # MediaPipeモデル配置先（初回自動ダウンロード）
 ├── stages/                                    # 動的ロードされるステージJSON群
-├── tests/                                     # ユニットテストスイート（73テスト）
+├── tests/                                     # ユニットテストスイート（75テスト）
 └── untitled26dec/
     ├── domain/                                # [Domain層] 純粋モデル・判定ロジック（外部ライブラリ非依存）
     │   ├── models.py                          # 値オブジェクト・ランタイムモデル・色定数
