@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Untitled26Dec Camera Bridge</title>
+  <style>
+__STYLE__
+  </style>
+</head>
+<body data-https-port="__HTTPS_PORT__" data-require-token="__REQUIRE_TOKEN__">
+  <h1>Untitled26Dec CAMERA</h1>
+  <div class="sub">WebSocket low-latency JPEG streamer (Chrome / Firefox / DuckDuckGo / Safari)</div>
+
+  <noscript>
+    <div class="card" style="border-color:#ff4655; color:#ffd4d8; font-size:13px;">
+      JavaScript が無効になっています。カメラ送信には JavaScript を有効にしてください。
+    </div>
+  </noscript>
+
+  <div class="card">
+    <video id="preview" autoplay playsinline muted></video>
+    <div class="row">
+      <button id="startBtn" class="primary">Start Camera</button>
+      <button id="flipBtn">Flip Camera</button>
+      <button id="stopBtn" class="stop">Stop</button>
+    </div>
+    <div class="preset-row">
+      <label for="qualityPreset">画質 / 速度:</label>
+      <select id="qualityPreset">
+        <option value="fast">高速優先 (320px / 軽量・トンネル推奨)</option>
+        <option value="balanced" selected>バランス (426px / 既定・快適)</option>
+        <option value="sharp">高精細 (640px / LAN向け)</option>
+      </select>
+    </div>
+    <div id="status" class="status">Initializing page...</div>
+    <div id="warn" class="warn"></div>
+    <a id="httpsSwitchLink" class="btn-link btn-https" style="display:none;" href="#">HTTPS 版へ切り替える</a>
+
+    <div class="log-box">
+      <div class="log-header">
+        <span>CONNECTION &amp; DEBUG LOG</span>
+        <div class="log-actions">
+          <button id="pingBtn" class="small" type="button">Ping</button>
+          <button id="copyLogBtn" class="small" type="button">Copy</button>
+          <button id="clearLogBtn" class="small" type="button">Clear</button>
+        </div>
+      </div>
+      <div id="debugLog" class="log-body"></div>
+    </div>
+
+    <div id="hint" class="hint">
+      Start Camera で PC 側のゲームが自動起動し、Stop で自動終了します。カクつく場合は「高速優先 (320px)」をお試しください。
+    </div>
+  </div>
+
+  <canvas id="capture" style="display:none;"></canvas>
+
+  <script>
+__SCRIPT__
+  </script>
+</body>
+</html>
