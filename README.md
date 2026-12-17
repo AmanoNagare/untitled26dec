@@ -179,7 +179,7 @@ Windows 環境では、コマンドを直接入力しなくても**同梱のス�
 
 ## 5. ディレクトリ構成・アーキテクチャ概要
 
-ゲームロジック（`domain` / `application`）を Pygame・OpenCV・MediaPipe から完全に分離した **4層 OOP アーキテクチャ** を採用しています。
+ゲームロジック（`domain` / `application`）を Pygame・OpenCV・MediaPipe から完全に分離した **4層 OOP アーキテクチャ** を採用しています。すべてのコードファイル（Python・HTML/CSS/JS・テスト含む）を **200行以内・1ファイル最大1クラス** の単一責務モジュールに分割し、見通しと保守性を高めています。
 
 ```text
 untitled26dec/
@@ -189,34 +189,80 @@ untitled26dec/
 ├── no_camera_tunnel.bat / .ps1                # WebカメラなしPC向け正規HTTPSトンネル起動（Firefox/DuckDuckGo推奨）
 ├── play_no_camera.bat / .ps1                  # WebカメラなしPC向け手動ゲーム起動ランチャー
 ├── main.py                                    # エントリーポイント・依存性組み立て・互換ファサード
-├── camera_bridge.py                           # HTTP/HTTPS・WebSocket(/ws)・MJPEG カメラ中継サーバー（自動起動・トークン・トンネル・QR対応）
+├── camera_bridge.py                           # カメラ中継サーバー CLI・互換ファサード
 ├── camera_sender.py                           # 別PC・テスト用カメラ送信CLI（--dummy対応）
 ├── generate_stages.py                         # 組み込み3ステージ（easy/normal/hard）生成CLI
 ├── models/                                    # MediaPipeモデル配置先（初回自動ダウンロード）
 ├── stages/                                    # 動的ロードされるステージJSON群
-├── tests/                                     # ユニットテストスイート（75テスト）
+├── tests/                                     # ユニットテストスイート（109テスト・構造不変条件テスト含む）
 └── untitled26dec/
     ├── domain/                                # [Domain層] 純粋モデル・判定ロジック（外部ライブラリ非依存）
-    │   ├── models.py                          # 値オブジェクト・ランタイムモデル・色定数
-    │   ├── events.py                          # ドメインイベント（JudgeEvent, StateChangedEvent）
-    │   └── notes.py                           # Strategyパターン（GateJudgeStrategy / TunnelJudgeStrategy）
+    │   ├── constants.py                       # タイミング定数・カラーパレット・型エイリアス
+    │   ├── math_utils.py                      # clamp / Catmull-Rom 補間 / RGB 合成 / 矩形正規化距離
+    │   ├── models/                            # 1クラス1ファイルの値オブジェクト・ランタイムモデル群
+    │   │   ├── gate_side_spec.py / gate_spec.py / gate_side_runtime.py / gate_runtime.py
+    │   │   ├── tunnel_waypoint.py / tunnel_spec.py / tunnel_runtime.py
+    │   │   ├── stage_metadata.py / stage_data.py
+    │   │   ├── finger_state.py / hand_debug_info.py / ui_button_spec.py
+    │   │   └── ripple_effect.py / particle_effect.py
+    │   ├── events/                            # ドメインイベント群（1クラス1ファイル）
+    │   │   ├── judge_event.py                 # 判定確定イベント（JudgeEvent）
+    │   │   └── state_changed_event.py         # 画面状態遷移イベント（StateChangedEvent）
+    │   └── notes/                             # Strategyパターン判定ロジック（1クラス1ファイル）
+    │       ├── note_judge_strategy.py         # 抽象基底ストラテジー（NoteJudgeStrategy）
+    │       ├── gate_judge_strategy.py         # ゲート判定（GateJudgeStrategy）
+    │       └── tunnel_judge_strategy.py       # トンネル判定（TunnelJudgeStrategy）
     ├── application/                           # [Application層] ゲーム進行・ステージ管理（外部ライブラリ非依存）
     │   ├── engine.py                          # 純粋ゲームエンジン（SlalomGameEngine）
-    │   ├── stage_repository.py                # Repositoryパターン（stages/*.json 動的探索・検証・読込）
-    │   └── stage_presets.py                   # 組み込み3ステージ（EASY/NORMAL/HARD）譜面定義
-    ├── infrastructure/                        # [Infrastructure層] ハードウェア・外部I/O
-    │   ├── camera_sources.py                  # FrameSource抽象 / CameraStream / NetworkCameraStream
-    │   ├── camera_bridge_html.py              # スマホブラウザ向け送信 UI（Firefox/DuckDuckGo/Safari/Chrome互換）
+    │   ├── effects.py                         # 波紋・パーティクル・ミスフラッシュ管理（EffectSystem）
+    │   ├── strategy_factory.py                # 判定ストラテジー・片手逆引きマップ組み立てヘルパー
+    │   ├── stage_repository.py                # Repositoryパターン（StageRepository）
+    │   ├── stage_presets.py                   # 組み込み3ステージ譜面プリセット再エクスポート
+    │   └── stages/                            # JSON解析・プリセット譜面生成ヘルパー群
+    │       ├── metadata_parser.py             # 任意メタデータ解決・アクセント色パーサ
+    │       ├── note_parser.py                 # ゲート/トンネル解析・リードイン補正・総時間算出
+    │       ├── preset_builders.py             # プリセット用共通ビルダ（make_gate / make_tunnel 等）
+    │       └── preset_easy.py / preset_normal.py / preset_hard.py
+    ├── infrastructure/                        # [Infrastructure層] ハードウェア・外部I/O・ネットワーク
+    │   ├── camera_sources/                    # カメラ取得アダプター群（1クラス1ファイル）
+    │   │   ├── frame_source.py                # 抽象インターフェース（FrameSource）
+    │   │   ├── camera_stream.py               # 物理Webカメラ非同期取得（CameraStream）
+    │   │   ├── network_camera_stream.py       # HTTP/MJPEG受信（NetworkCameraStream）
+    │   │   ├── mjpeg_client.py                # HTTP疎通・JPEGデコード・MJPEGパーサ
+    │   │   ├── image_crop.py                  # アスペクト比維持センタークロップ
+    │   │   └── camera_factory.py              # 物理/ネットワーク切替ファクトリ（open_camera）
+    │   ├── hand_tracker.py                    # MediaPipe 軽量ハンドトラッキング（HandTracker）
+    │   ├── tracking/                          # モデル取得・バックエンド別検出ヘルパー
+    │   │   ├── model_downloader.py            # hand_landmarker.task 自動ダウンロード
+    │   │   └── landmark_detector.py           # 縮小RGB変換・Solutions/Tasks検出・左右割当
+    │   ├── bridge/                            # カメラ中継サーバー実装群（1クラス1ファイル）
+    │   │   ├── bridge_server.py / bridge_handler.py / bridge_auth.py
+    │   │   ├── ws_protocol.py / mjpeg_responder.py
+    │   │   ├── latest_frame_buffer.py / stream_stats_tracker.py / game_process_controller.py
+    │   │   ├── tunnel_discovery.py / cloudflare_tunnel.py / localhost_run_tunnel.py
+    │   │   └── bridge_cli.py / bridge_startup.py / bridge_log.py
+    │   ├── sender/                            # 別PCカメラ送信クライアント実装群
+    │   │   ├── frame_encoder.py               # ダミー画像生成・JPEG圧縮・ローカルカメラ取得
+    │   │   └── persistent_frame_poster.py     # Keep-Alive 連続POSTクライアント
+    │   ├── camera_bridge_html.py              # モバイル送信 UI HTML アセンブラ
+    │   ├── mobile_assets/                     # スマホブラウザ送信 UI 静的アセット群（HTML/CSS/JS）
+    │   │   └── template.html / styles.css / state_and_log.js / transport.js / camera_loop.js
     │   ├── tls_certs.py                       # LAN 自動自己署名 TLS 証明書生成・キャッシュ
-    │   ├── terminal_qr.py                     # ターミナル用 QR コード描画（UTF-8 / cp932 フォールバック対応）
-    │   └── hand_tracker.py                    # MediaPipe 軽量ハンドトラッキング（HandTracker）
-    └── presentation/                          # [Presentation層] 画面状態・UI・2.5D描画
-        ├── states.py                          # Stateパターン（MenuState / PlayingState / ResultState）
-        ├── widgets.py                         # 1.0秒指ホバーUI（HoverUIController）・動的ステージカード
-        ├── course_renderer.py                 # 2.5D透視コース・中心拡大フィルゲージ・トンネル描画
-        ├── ui_renderer.py                     # リードイン・HUD・メニュー・リザルト画面描画
+    │   └── terminal_qr.py                     # ターミナル用 QR コード描画（UTF-8 / cp932 対応）
+    └── presentation/                          # [Presentation層] 画面状態・UI・2.5D描画・メインループ
+        ├── app_loop.py                        # Pygameイベント処理・カメラポーリング・60fpsループ
+        ├── renderer.py                        # Pygame 透過オーバーレイ統合レンダラー（SlalomRenderer）
+        ├── course_renderer.py                 # 2.5D コース描画ミックスイン（CourseRenderMixin）
+        ├── course/                            # 2.5D 透視投影・ゲート・トンネル・エフェクト描画部品
+        │   └── projection.py / zone_guides.py / rail_drawer.py / gate_drawer.py / tunnel_drawer.py / effect_drawer.py
+        ├── ui_renderer.py                     # メニュー・リザルト・HUD 描画ミックスイン（UIRenderMixin）
+        ├── ui/                                # リードイン・HUD・メニュー・リザルト描画部品
+        │   └── lead_in_drawer.py / hud_drawer.py / menu_drawer.py / result_drawer.py
         ├── debug_renderer.py                  # F3デバッグモード（MediaPipe 21関節骨格・認識HUD描画）
-        └── renderer.py                        # Pygame 透過オーバーレイ統合レンダラー（SlalomRenderer）
+        ├── states/                            # Stateパターン画面状態群（1クラス1ファイル）
+        │   └── screen_state.py / menu_state.py / playing_state.py / result_state.py
+        └── widgets/                           # 指ホバーUI・カード・ボタン部品群
+            └── hover_ui_controller.py / stage_cards.py / minimal_button.py
 ```
 
 ---
